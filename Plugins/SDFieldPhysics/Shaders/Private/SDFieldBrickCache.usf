@@ -1,0 +1,190 @@
+#include "/Engine/Private/Common.ush"
+
+struct FSDFieldGpuEdit
+{
+	float4 CenterAndScale;
+	float4 InverseRotation;
+	float4 InverseScaleAndShape;
+	float4 DimensionsAndOperation;
+};
+
+struct FSDFieldGpuNode
+{
+	float4 MinAndScale;
+	float4 MaxAndFlags;
+	int4 Indices;
+};
+
+struct FSDFieldGpuRequest
+{
+	float4 MinAndCellSize;
+	int4 SlotAndLevel;
+};
+
+StructuredBuffer<FSDFieldGpuEdit> Edits;
+StructuredBuffer<FSDFieldGpuNode> Nodes;
+StructuredBuffer<FSDFieldGpuRequest> Requests;
+RWTexture3D<uint> Indirection;
+RWTexture3D<float> BrickAtlas;
+RWStructuredBuffer<uint> FreeWords;
+RWStructuredBuffer<uint> Status;
+uint RequestCount;
+uint NodeCount;
+uint GridSize;
+uint MaxBricks;
+
+groupshared float Samples[125];
+groupshared uint SignFlags;
+groupshared uint AllocatedSlot;
+
+float3 RotateByQuat(float3 V, float4 Q)
+{
+	float3 T = 2.0 * cross(Q.xyz, V);
+	return V + Q.w * T + cross(Q.xyz, T);
+}
+
+float EvaluatePrimitive(FSDFieldGpuEdit Edit, float3 P)
+{
+	float3 Q = RotateByQuat(P - Edit.CenterAndScale.xyz, Edit.InverseRotation) * Edit.InverseScaleAndShape.xyz;
+	uint Shape = (uint)Edit.InverseScaleAndShape.w;
+	float D;
+	if (Shape == 0)
+	{
+		D = length(Q) - Edit.DimensionsAndOperation.x;
+	}
+	else if (Shape == 2)
+	{
+		float HalfSegment = Edit.DimensionsAndOperation.z - Edit.DimensionsAndOperation.x;
+		Q.z -= clamp(Q.z, -HalfSegment, HalfSegment);
+		D = length(Q) - Edit.DimensionsAndOperation.x;
+	}
+	else
+	{
+		float3 B = abs(Q) - Edit.DimensionsAndOperation.xyz;
+		D = length(max(B, 0.0)) + min(max(B.x, max(B.y, B.z)), 0.0);
+	}
+	return D * Edit.CenterAndScale.w;
+}
+
+float EvaluateField(float3 P, float Band)
+{
+	float Distance = Band;
+	uint NodeIndex = 0;
+	while (NodeIndex < NodeCount)
+	{
+		FSDFieldGpuNode Node = Nodes[NodeIndex];
+		uint Flags = (uint)Node.MaxAndFlags.w;
+		if ((Flags & 3u) == 3u)
+		{
+			float3 Separation = max(max(Node.MinAndScale.xyz - P, P - Node.MaxAndFlags.xyz), 0.0);
+			float LowerBound = length(Separation) * Node.MinAndScale.w;
+			if (LowerBound > 0.0 && LowerBound > Distance + 0.001)
+			{
+				NodeIndex = (uint)Node.Indices.w;
+				continue;
+			}
+		}
+		int EditIndex = Node.Indices.z;
+		if (EditIndex >= 0)
+		{
+			FSDFieldGpuEdit Edit = Edits[EditIndex];
+			float Value = clamp(EvaluatePrimitive(Edit, P), -Band, Band);
+			uint Operation = (uint)Edit.DimensionsAndOperation.w;
+			Distance = Operation == 0 ? min(Distance, Value)
+				: Operation == 1 ? max(Distance, Value) : max(Distance, -Value);
+		}
+		++NodeIndex;
+	}
+	return Distance;
+}
+
+[numthreads(64, 1, 1)]
+void ClearBricksCS(uint3 DispatchId : SV_DispatchThreadID)
+{
+	if (DispatchId.x >= RequestCount)
+	{
+		return;
+	}
+	int4 Slot = Requests[DispatchId.x].SlotAndLevel;
+	int3 MapCoord = int3(Slot.xy, Slot.z + Slot.w * (int)GridSize);
+	uint Previous = Indirection[MapCoord];
+	if (Previous != 0)
+	{
+		uint Index = Previous - 1;
+		uint Ignored;
+		InterlockedOr(FreeWords[Index / 32], 1u << (Index % 32), Ignored);
+	}
+	Indirection[MapCoord] = 0;
+}
+
+[numthreads(128, 1, 1)]
+void BuildBricksCS(uint3 GroupId : SV_GroupID, uint GroupThread : SV_GroupIndex)
+{
+	if (GroupId.x >= RequestCount)
+	{
+		return;
+	}
+	if (GroupThread == 0)
+	{
+		SignFlags = 0;
+		AllocatedSlot = 0xffffffffu;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	FSDFieldGpuRequest Request = Requests[GroupId.x];
+	if (GroupThread < 125)
+	{
+		uint3 Local = uint3(GroupThread % 5, (GroupThread / 5) % 5, GroupThread / 25);
+		float CellSize = Request.MinAndCellSize.w;
+		float Band = 2.0 * sqrt(3.0) * CellSize;
+		float Value = EvaluateField(Request.MinAndCellSize.xyz + float3(Local) * CellSize, Band);
+		Samples[GroupThread] = Value;
+		uint Ignored;
+		InterlockedOr(SignFlags, Value < 0.0 ? 1u : 2u, Ignored);
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	if (GroupThread == 0 && SignFlags == 3u)
+	{
+		uint WordCount = (MaxBricks + 31u) / 32u;
+		for (uint WordOffset = 0; WordOffset < WordCount && AllocatedSlot == 0xffffffffu; ++WordOffset)
+		{
+			uint WordIndex = (GroupId.x + WordOffset) % WordCount;
+			uint Expected = FreeWords[WordIndex];
+			while (Expected != 0)
+			{
+				uint Bit = firstbitlow(Expected);
+				uint Index = WordIndex * 32u + Bit;
+				if (Index >= MaxBricks)
+				{
+					break;
+				}
+				uint Original;
+				InterlockedCompareExchange(FreeWords[WordIndex], Expected, Expected & ~(1u << Bit), Original);
+				if (Original == Expected)
+				{
+					AllocatedSlot = Index;
+					break;
+				}
+				Expected = Original;
+			}
+		}
+		if (AllocatedSlot == 0xffffffffu)
+		{
+			Status[GroupId.x] = 1u;
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (AllocatedSlot != 0xffffffffu && GroupThread < 125)
+	{
+		uint3 AtlasBrick = uint3(AllocatedSlot % 16u, (AllocatedSlot / 16u) % 16u, AllocatedSlot / 256u);
+		uint3 Local = uint3(GroupThread % 5, (GroupThread / 5) % 5, GroupThread / 25);
+		BrickAtlas[AtlasBrick * 5u + Local] = Samples[GroupThread];
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (GroupThread == 0 && AllocatedSlot != 0xffffffffu)
+	{
+		int4 Slot = Request.SlotAndLevel;
+		Indirection[int3(Slot.xy, Slot.z + Slot.w * (int)GridSize)] = AllocatedSlot + 1u;
+	}
+}

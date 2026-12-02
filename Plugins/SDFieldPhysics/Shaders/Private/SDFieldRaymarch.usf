@@ -1,0 +1,184 @@
+#include "/Engine/Private/Common.ush"
+
+Texture3D<uint> FieldIndirection;
+Texture3D<float> FieldAtlas;
+SamplerState FieldSampler;
+float4 ClipOrigins[6];
+int4 ClipSlots[6];
+uint ClipLevels;
+uint GridSize;
+uint MaxRaySteps;
+float3 AtlasDimensions;
+float3 SceneMin;
+float3 SceneMax;
+float4 SurfaceColor;
+float4x4 ClipToTranslatedWorld;
+float4x4 TranslatedWorldToClip;
+float4x4 TranslatedToField;
+float4x4 FieldToTranslated;
+float3 CameraTranslated;
+float2 ViewMin;
+float2 ViewSize;
+uint IsPerspective;
+
+bool IntersectBox(float3 Origin, float3 Direction, float3 MinBound, float3 MaxBound, out float Near, out float Far)
+{
+	float3 SafeDirection = select(abs(Direction) < 1.e-8, select(Direction < 0.0, -1.e-8, 1.e-8), Direction);
+	float3 A = (MinBound - Origin) / SafeDirection;
+	float3 B = (MaxBound - Origin) / SafeDirection;
+	float3 MinT = min(A, B);
+	float3 MaxT = max(A, B);
+	Near = max(MinT.x, max(MinT.y, MinT.z));
+	Far = min(MaxT.x, min(MaxT.y, MaxT.z));
+	return Far >= max(Near, 0.0);
+}
+
+bool SampleField(float3 P, out float Distance, out float CellSize, out float EmptyStep, float3 Direction)
+{
+	[loop]
+	for (uint Level = 0; Level < ClipLevels; ++Level)
+	{
+		float4 Origin = ClipOrigins[Level];
+		float Width = Origin.w * 4.0;
+		float3 Grid = (P - Origin.xyz) / Width;
+		int3 LocalBrick = (int3)floor(Grid);
+		if (all(LocalBrick >= 0) && all(LocalBrick < (int)GridSize))
+		{
+			int3 Slot = (LocalBrick + ClipSlots[Level].xyz) % (int)GridSize;
+			uint AtlasIndex = FieldIndirection.Load(int4(Slot.xy, Slot.z + Level * GridSize, 0));
+			CellSize = Origin.w;
+			if (AtlasIndex == 0)
+			{
+				float3 BrickMin = Origin.xyz + float3(LocalBrick) * Width;
+				float3 Next = select(Direction >= 0.0, BrickMin + Width, BrickMin);
+				float3 SafeDirection = select(abs(Direction) < 1.e-8, select(Direction < 0.0, -1.e-8, 1.e-8), Direction);
+				float3 Exit = max((Next - P) / SafeDirection, 0.0);
+				EmptyStep = min(Exit.x, min(Exit.y, Exit.z)) + CellSize * 0.001;
+				return false;
+			}
+			uint BrickIndex = AtlasIndex - 1;
+			uint3 AtlasBrick = uint3(BrickIndex % 16u, (BrickIndex / 16u) % 16u, BrickIndex / 256u);
+			float3 Texel = float3(AtlasBrick * 5u) + frac(Grid) * 4.0 + 0.5;
+			Distance = FieldAtlas.SampleLevel(FieldSampler, Texel / AtlasDimensions, 0);
+			EmptyStep = 0.0;
+			return true;
+		}
+	}
+	CellSize = 0.0;
+	EmptyStep = -1.0;
+	return false;
+}
+
+void MainPS(float4 Position : SV_POSITION, out float4 OutColor : SV_Target0, out float OutDepth : SV_Depth)
+{
+	float2 UV = (Position.xy - ViewMin) / ViewSize;
+	float2 NDC = float2(UV.x * 2.0 - 1.0, 1.0 - UV.y * 2.0);
+	float4 NearH = mul(float4(NDC, 1.0, 1.0), ClipToTranslatedWorld);
+	float4 FarH = mul(float4(NDC, 0.0001, 1.0), ClipToTranslatedWorld);
+	float3 NearWorld = NearH.xyz / NearH.w;
+	float3 FarWorld = FarH.xyz / FarH.w;
+	float3 WorldOrigin = IsPerspective != 0 ? CameraTranslated : NearWorld;
+	float3 Origin = mul(float4(WorldOrigin, 1.0), TranslatedToField).xyz;
+	float3 Direction = normalize(mul(float4(FarWorld - WorldOrigin, 0.0), TranslatedToField).xyz);
+
+	float NearT, FarT;
+	if (!IntersectBox(Origin, Direction, SceneMin, SceneMax, NearT, FarT))
+	{
+		discard;
+	}
+	float3 OuterMin = ClipOrigins[ClipLevels - 1].xyz;
+	float3 OuterMax = OuterMin + ClipOrigins[ClipLevels - 1].w * 4.0 * GridSize;
+	float ClipNear, ClipFar;
+	if (!IntersectBox(Origin, Direction, OuterMin, OuterMax, ClipNear, ClipFar))
+	{
+		discard;
+	}
+	float T = max(max(NearT, ClipNear), 0.0);
+	FarT = min(FarT, ClipFar);
+	bool HasPrevious = false;
+	float PreviousT = T;
+	float PreviousDistance = 0.0;
+	float HitCellSize = 0.0;
+	bool Hit = false;
+
+	[loop]
+	for (uint Iteration = 0; Iteration < MaxRaySteps && T <= FarT; ++Iteration)
+	{
+		float Distance, CellSize, EmptyStep;
+		if (!SampleField(Origin + Direction * T, Distance, CellSize, EmptyStep, Direction))
+		{
+			if (EmptyStep < 0.0)
+			{
+				break;
+			}
+			HasPrevious = false;
+			T += max(EmptyStep, CellSize * 0.001);
+			continue;
+		}
+		if (abs(Distance) <= CellSize * 0.025)
+		{
+			Hit = true;
+			HitCellSize = CellSize;
+			break;
+		}
+		if (HasPrevious && ((PreviousDistance < 0.0) != (Distance < 0.0)))
+		{
+			float A = PreviousT;
+			float B = T;
+			[unroll]
+			for (uint I = 0; I < 6; ++I)
+			{
+				float M = (A + B) * 0.5;
+				float MidDistance, MidSize, MidStep;
+				if (!SampleField(Origin + Direction * M, MidDistance, MidSize, MidStep, Direction))
+				{
+					break;
+				}
+				if ((MidDistance < 0.0) == (PreviousDistance < 0.0))
+				{
+					A = M;
+				}
+				else
+				{
+					B = M;
+				}
+			}
+			T = (A + B) * 0.5;
+			Hit = true;
+			HitCellSize = CellSize;
+			break;
+		}
+		HasPrevious = true;
+		PreviousT = T;
+		PreviousDistance = Distance;
+		T += clamp(abs(Distance) * 0.5, CellSize * 0.1, CellSize * 0.5);
+	}
+	if (!Hit)
+	{
+		discard;
+	}
+
+	float3 HitPoint = Origin + Direction * T;
+	float3 Gradient = 0.0;
+	float E = HitCellSize * 0.5;
+	[unroll]
+	for (uint Axis = 0; Axis < 3; ++Axis)
+	{
+		float3 Offset = 0.0;
+		Offset[Axis] = E;
+		float D1, D0, Size, Step;
+		bool Has1 = SampleField(HitPoint + Offset, D1, Size, Step, Direction);
+		bool Has0 = SampleField(HitPoint - Offset, D0, Size, Step, Direction);
+		if (Has1 && Has0)
+		{
+			Gradient[Axis] = D1 - D0;
+		}
+	}
+	float3 FieldNormal = dot(Gradient, Gradient) > 1.e-12 ? normalize(Gradient) : -Direction;
+	float3 WorldNormal = normalize(mul(float4(FieldNormal, 0.0), transpose(TranslatedToField)).xyz);
+	float Lighting = 0.25 + 0.75 * saturate(dot(WorldNormal, normalize(float3(0.35, -0.45, 0.82))));
+	OutColor = float4(SurfaceColor.rgb * Lighting, SurfaceColor.a);
+	float3 TranslatedHit = mul(float4(HitPoint, 1.0), FieldToTranslated).xyz;
+	float4 Clip = mul(float4(TranslatedHit, 1.0), TranslatedWorldToClip);
+	OutDepth = saturate(Clip.z / Clip.w);
+}

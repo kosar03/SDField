@@ -28,10 +28,13 @@ RWTexture3D<uint> Indirection;
 RWTexture3D<float> BrickAtlas;
 RWStructuredBuffer<uint> FreeWords;
 RWStructuredBuffer<uint> Status;
+StructuredBuffer<float4> TestPoints;
+RWStructuredBuffer<float> TestDistances;
 uint RequestCount;
 uint NodeCount;
 uint GridSize;
 uint MaxBricks;
+uint TestPointCount;
 
 groupshared float Samples[125];
 groupshared uint SignFlags;
@@ -96,6 +99,16 @@ float EvaluateField(float3 P, float Band)
 		++NodeIndex;
 	}
 	return Distance;
+}
+
+[numthreads(64, 1, 1)]
+void EvaluateTestPointsCS(uint3 DispatchId : SV_DispatchThreadID)
+{
+	if (DispatchId.x < TestPointCount)
+	{
+		float4 Point = TestPoints[DispatchId.x];
+		TestDistances[DispatchId.x] = EvaluateField(Point.xyz, Point.w);
+	}
 }
 
 [numthreads(64, 1, 1)]

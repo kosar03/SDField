@@ -20,7 +20,7 @@ namespace SDFieldChanges
 			const FVector Scale = Edit.Transform.GetScale3D().GetAbs();
 			const double Ratio = Scale.GetMax() / FMath::Min3(Scale.X, Scale.Y, Scale.Z);
 			const double Magnitude = FMath::Max(Bounds.Min.GetAbs().GetMax(), Bounds.Max.GetAbs().GetMax());
-			const double Padding = DistanceBand * Ratio + Magnitude * 1.0e-12 + UE_KINDA_SMALL_NUMBER;
+			const double Padding = DistanceBand * Ratio + Magnitude * 1.0e-5 + UE_KINDA_SMALL_NUMBER;
 			if (!FMath::IsFinite(Padding))
 			{
 				return false;

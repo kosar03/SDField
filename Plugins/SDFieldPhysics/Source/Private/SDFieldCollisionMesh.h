@@ -5,8 +5,8 @@
 
 struct FSDFieldCollisionMesh
 {
-	TArray<FVector> Vertices;
-	TArray<int32> Indices;
+	TArray<FVector> 	Vertices;
+	TArray<int32> 		Indices;
 };
 
 namespace SDFieldCollisionMesh

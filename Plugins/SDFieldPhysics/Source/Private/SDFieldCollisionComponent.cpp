@@ -41,6 +41,7 @@ struct USDFieldCollisionComponent::FState
 		bool bDirty = true;
 		bool bInFlight = false;
 		bool bFailed = false;
+		bool bHasResult = false;
 		TWeakObjectPtr<UProceduralMeshComponent> Mesh;
 		TWeakObjectPtr<UBodySetup> PreviousBodySetup;
 		double CookStart = 0.0;
@@ -51,6 +52,7 @@ struct USDFieldCollisionComponent::FState
 	FSDFieldCollisionSettings Settings;
 	TSharedPtr<const FSDFieldScene, ESPMode::ThreadSafe> Scene;
 	TMap<FIntVector, FChunk> Chunks;
+	TSet<FIntVector> MissingChunks;
 	TArray<FBox> DirtyBounds;
 	FVector LastFocus = FVector::ZeroVector;
 	FTransform LastTransform = FTransform::Identity;
@@ -76,6 +78,10 @@ struct USDFieldCollisionComponent::FState
 	{
 		Chunk.bDirty = true;
 		Chunk.bFailed = false;
+		if (!Chunk.Mesh.IsValid())
+		{
+			Chunk.bHasResult = false;
+		}
 		Chunk.Version = ++NextVersion;
 	}
 
@@ -231,6 +237,7 @@ bool USDFieldCollisionComponent::Configure(const FSDFieldScene& Scene, const FSD
 			RemoveChunk(Key);
 		}
 		State->DirtyBounds.Reset();
+		State->MissingChunks.Reset();
 	}
 	else if (State->Scene)
 	{
@@ -246,6 +253,10 @@ bool USDFieldCollisionComponent::Configure(const FSDFieldScene& Scene, const FSD
 		}
 		else if (!Dirty.IsEmpty())
 		{
+			if (!State->MissingChunks.IsEmpty())
+			{
+				State->bFullRefresh = true;
+			}
 			for (auto& Pair : State->Chunks)
 			{
 				const FBox ChunkBox = State->ChunkBounds(Pair.Key);
@@ -287,6 +298,7 @@ void USDFieldCollisionComponent::Disable()
 	State->bEnabled = false;
 	State->Scene.Reset();
 	State->DirtyBounds.Reset();
+	State->MissingChunks.Reset();
 	TArray<FIntVector> Keys;
 	State->Chunks.GetKeys(Keys);
 	for (const FIntVector& Key : Keys)
@@ -310,7 +322,7 @@ int32 USDFieldCollisionComponent::GetChunkCount() const
 
 int32 USDFieldCollisionComponent::GetPendingChunkCount() const
 {
-	int32 Count = 0;
+	int32 Count = State->MissingChunks.Num();
 	for (const auto& Pair : State->Chunks)
 	{
 		Count += Pair.Value.bDirty || Pair.Value.bInFlight || Pair.Value.bAwaitingCook || Pair.Value.bFailed ? 1 : 0;
@@ -328,17 +340,13 @@ FString USDFieldCollisionComponent::GetStatusDescription() const
 		Cooking += Pair.Value.bAwaitingCook ? 1 : 0;
 		Failed += Pair.Value.bFailed ? 1 : 0;
 	}
-	return FString::Printf(TEXT("chunks=%d dirty=%d building=%d cooking=%d failed=%d"),
-		State->Chunks.Num(), Dirty, Building, Cooking, Failed);
+	return FString::Printf(TEXT("chunks=%d dirty=%d building=%d cooking=%d failed=%d missing=%d"),
+		State->Chunks.Num(), Dirty, Building, Cooking, Failed, State->MissingChunks.Num());
 }
 
-bool USDFieldCollisionComponent::IsReadyAround(const FVector& WorldPosition, double Radius) const
+bool USDFieldCollisionComponent::IsWithinCoverage(const FVector& WorldPosition, double Radius) const
 {
-	if (!State->bEnabled)
-	{
-		return false;
-	}
-	if (!State->bHasFocus || State->bFullRefresh || !State->DirtyBounds.IsEmpty()
+	if (!State->bEnabled || !State->bHasFocus
 		|| !SDFieldCollision::IsFiniteVector(WorldPosition) || !FMath::IsFinite(Radius) || Radius < 0.0)
 	{
 		return false;
@@ -350,10 +358,28 @@ bool USDFieldCollisionComponent::IsReadyAround(const FVector& WorldPosition, dou
 	}
 	const FBox LocalBox = FBox(WorldPosition - FVector(Radius), WorldPosition + FVector(Radius))
 		.InverseTransformBy(GetComponentTransform());
+	for (const FIntVector& Key : State->MissingChunks)
+	{
+		if (State->ChunkBounds(Key).Intersect(LocalBox))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool USDFieldCollisionComponent::IsReadyAround(const FVector& WorldPosition, double Radius) const
+{
+	if (!IsWithinCoverage(WorldPosition, Radius) || State->bFullRefresh || !State->DirtyBounds.IsEmpty())
+	{
+		return false;
+	}
+	const FBox LocalBox = FBox(WorldPosition - FVector(Radius), WorldPosition + FVector(Radius))
+		.InverseTransformBy(GetComponentTransform());
 	for (const auto& Pair : State->Chunks)
 	{
 		const FState::FChunk& Chunk = Pair.Value;
-		if ((Chunk.bDirty || Chunk.bInFlight || Chunk.bAwaitingCook || Chunk.bFailed)
+		if (!Chunk.bHasResult && (Chunk.bDirty || Chunk.bInFlight || Chunk.bAwaitingCook || Chunk.bFailed)
 			&& State->ChunkBounds(Pair.Key).Intersect(LocalBox))
 		{
 			return false;
@@ -410,6 +436,7 @@ void USDFieldCollisionComponent::TickComponent(float DeltaTime, ELevelTick TickT
 			return FVector::DistSquared(Transform.TransformPosition(State->ChunkBounds(A).GetCenter()), Focus)
 				< FVector::DistSquared(Transform.TransformPosition(State->ChunkBounds(B).GetCenter()), Focus);
 		});
+		State->MissingChunks.Reset();
 		if (Desired.Num() > State->Settings.MaxChunks)
 		{
 			if (!State->bReportedChunkLimit)
@@ -417,6 +444,10 @@ void USDFieldCollisionComponent::TickComponent(float DeltaTime, ELevelTick TickT
 				UE_LOG(LogSDFieldCollision, Warning, TEXT("SDF collision chunk budget reached (%d of %d); increase Max Collision Chunks for complete coverage."),
 					State->Settings.MaxChunks, Desired.Num());
 				State->bReportedChunkLimit = true;
+			}
+			for (int32 Index = State->Settings.MaxChunks; Index < Desired.Num(); ++Index)
+			{
+				State->MissingChunks.Add(Desired[Index]);
 			}
 			Desired.SetNum(State->Settings.MaxChunks);
 		}
@@ -522,6 +553,7 @@ void USDFieldCollisionComponent::TickComponent(float DeltaTime, ELevelTick TickT
 			{
 				UE_LOG(LogSDFieldCollision, Verbose, TEXT("Collision chunk %s finished cooking."), *Pair.Key.ToString());
 				Chunk.bAwaitingCook = false;
+				Chunk.bHasResult = true;
 			}
 			else if (!Chunk.bCookWarning && Now - Chunk.CookStart > 10.0)
 			{
@@ -529,7 +561,7 @@ void USDFieldCollisionComponent::TickComponent(float DeltaTime, ELevelTick TickT
 				Chunk.bCookWarning = true;
 			}
 		}
-		if (Chunk.bDirty && !Chunk.bInFlight)
+		if (Chunk.bDirty && !Chunk.bInFlight && !Chunk.bAwaitingCook)
 		{
 			Pending.Add(Pair.Key);
 		}
@@ -585,18 +617,22 @@ void USDFieldCollisionComponent::CompleteChunk(FIntVector Key, uint64 Version, b
 		return;
 	}
 	Chunk->bInFlight = false;
-	if (!State->bEnabled || Chunk->Version != Version)
+	if (!State->bEnabled)
 	{
 		return;
 	}
 	if (!bSuccess)
 	{
-		Chunk->bFailed = true;
+		Chunk->bFailed = Chunk->Version == Version;
 		UE_LOG(LogSDFieldCollision, Error, TEXT("Failed to build SDF collision chunk %s: %s"), *Key.ToString(), *Error);
 		return;
 	}
 	if (Mesh.Indices.IsEmpty())
 	{
+		if (Chunk->Version != Version)
+		{
+			return;
+		}
 		if (UProceduralMeshComponent* Existing = Chunk->Mesh.Get())
 		{
 			CollisionMeshes.Remove(Existing);
@@ -604,6 +640,7 @@ void USDFieldCollisionComponent::CompleteChunk(FIntVector Key, uint64 Version, b
 			Chunk->Mesh.Reset();
 		}
 		Chunk->bAwaitingCook = false;
+		Chunk->bHasResult = true;
 		return;
 	}
 	UProceduralMeshComponent* Component = Chunk->Mesh.Get();

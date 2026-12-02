@@ -4,7 +4,8 @@
 #include "SDFieldDebugActor.h"
 #include "SDFieldClipmap.h"
 #include "SDFieldCollisionMesh.h"
-#include "Misc\AutomationTest.h"
+#include "SDFieldChanges.h"
+#include "Misc/AutomationTest.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldSceneTest, "SDFieldPhysics.Scene.Queries",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -58,7 +59,7 @@ bool FSDFieldSceneTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Non-uniform scale gives conservative bound"), FMath::IsNearlyEqual(Distance, 5.0));
 	FSDFieldRayHit Hit;
 	TestTrue(TEXT("Ray hits scaled sphere"), Scene.Raycast(FVector(30, 0, 0), FVector(-1, 0, 0), 30, 0.001, 100, Hit));
-	TestTrue(TEXT("Ray hit position"), FMath::IsNearlyEqual(Hit.Position.X, 20.0, 0.01));
+	TestTrue(TEXT("Ray hit position"), FMath::IsNearlyEqual(Hit.Location.X, 20.0, 0.01));
 	TestTrue(TEXT("Ray hit normal"), Hit.Normal.X > 0.99);
 	TestFalse(TEXT("Ray misses with short range"), Scene.Raycast(FVector(30, 0, 0), FVector(-1, 0, 0), 5, 0.001, 100, Hit));
 	TestFalse(TEXT("Reject zero ray"), Scene.Raycast(FVector::ZeroVector, FVector::ZeroVector, 10, 0.01, 10, Hit));
@@ -66,6 +67,70 @@ bool FSDFieldSceneTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Reject singular transform"), Scene.UpdateEdit(0, Sphere));
 	TestTrue(TEXT("Invalid update leaves scene intact"), Scene.Evaluate(FVector(30, 0, 0), Distance));
 	TestTrue(TEXT("Previous edit retained"), FMath::IsNearlyEqual(Distance, 5.0));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldRayHitTest, "SDFieldPhysics.Scene.RayHit",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSDFieldRayHitTest::RunTest(const FString& Parameters)
+{
+	FSDFieldScene Scene;
+	FSDFieldEdit Sphere;
+	Sphere.Dimensions = FVector(10);
+	TestTrue(TEXT("Add raycast sphere"), Scene.AddEdit(Sphere));
+	FSDFieldRayHit Hit;
+	Hit.bStartPenetrating = true;
+	Hit.PenetrationDepth = 42.0f;
+	Hit.FaceIndex = 42;
+	Hit.Item = 42;
+	const FVector Start(15, 0, 0);
+	TestTrue(TEXT("Raycast hits sphere"), Scene.Raycast(Start, FVector(-2, 0, 0), 30, 0.001, 100, Hit));
+	const FHitResult& StandardHit = Hit;
+	TestTrue(TEXT("Hit is blocking, not penetrating"), StandardHit.bBlockingHit && !StandardHit.bStartPenetrating);
+	TestTrue(TEXT("Location and impact point match ray hit"), Hit.Location.Equals(FVector(10, 0, 0), 0.01)
+		&& Hit.ImpactPoint.Equals(Hit.Location, 0.001));
+	TestTrue(TEXT("Normals match the outward surface normal"), Hit.Normal.Equals(FVector(1, 0, 0), 0.001)
+		&& Hit.ImpactNormal.Equals(Hit.Normal, 0.001));
+	TestTrue(TEXT("Distance and time describe the full ray"), FMath::IsNearlyEqual(Hit.Distance, 5.0f, 0.01f)
+		&& FMath::IsNearlyEqual(Hit.Time, 1.0f / 6.0f, 0.001f));
+	TestTrue(TEXT("Trace endpoints use the normalized direction"), Hit.TraceStart.Equals(Start)
+		&& Hit.TraceEnd.Equals(FVector(-15, 0, 0)));
+	TestTrue(TEXT("Unavailable object and face metadata is reset"), Hit.GetActor() == nullptr
+		&& Hit.GetComponent() == nullptr && !Hit.PhysMaterial.IsValid()
+		&& Hit.FaceIndex == INDEX_NONE && Hit.Item == INDEX_NONE && Hit.PenetrationDepth == 0.0f);
+
+	const FHitResult Previous = Hit;
+	TestFalse(TEXT("Ray misses with insufficient range"), Scene.Raycast(Start, FVector(-1, 0, 0), 4, 0.001, 100, Hit));
+	TestTrue(TEXT("Miss preserves the previous result"), Hit.Location.Equals(Previous.Location)
+		&& Hit.TraceEnd.Equals(Previous.TraceEnd) && Hit.Time == Previous.Time && Hit.bBlockingHit == Previous.bBlockingHit);
+	TestFalse(TEXT("Undefined inside normal fails"), Scene.Raycast(FVector::ZeroVector, FVector(1, 0, 0), 0, 0.001, 10, Hit));
+	TestTrue(TEXT("Failed normal preserves the previous result"), Hit.Location.Equals(Previous.Location)
+		&& Hit.FaceIndex == Previous.FaceIndex);
+
+	TestTrue(TEXT("Ray starts inside"), Scene.Raycast(FVector(1, 0, 0), FVector(1, 0, 0), 0, 0.001, 10, Hit));
+	TestTrue(TEXT("Inside hit reports initial penetration"), Hit.bBlockingHit && Hit.bStartPenetrating
+		&& Hit.Time == 0.0f && Hit.Distance == 0.0f && Hit.PenetrationDepth == 0.0f);
+	TestTrue(TEXT("Zero-length trace ends at start"), Hit.TraceStart.Equals(FVector(1, 0, 0))
+		&& Hit.TraceEnd.Equals(Hit.TraceStart) && Hit.ImpactPoint.Equals(Hit.Location));
+	TestTrue(TEXT("Tolerance hit outside sphere"), Scene.Raycast(FVector(10.0005, 0, 0), FVector(1, 0, 0), 1, 0.001, 10, Hit));
+	TestFalse(TEXT("Tolerance hit is not initial penetration"), Hit.bStartPenetrating);
+
+	FSDFieldScene HugeScene;
+	Sphere.Dimensions = FVector(1.e36);
+	Sphere.Transform.SetLocation(FVector(4.e38, 0, 0));
+	TestTrue(TEXT("Add distant sphere"), HugeScene.AddEdit(Sphere));
+	const FVector FarSurface(4.e38 - 1.e36, 0, 0);
+	double FarDistance = 0.0;
+	FVector FarNormal;
+	TestTrue(TEXT("Distant surface distance is evaluable"), HugeScene.Evaluate(FarSurface, FarDistance)
+		&& FMath::Abs(FarDistance) <= 1.e32);
+	TestTrue(TEXT("Distant surface normal is evaluable"), HugeScene.EvaluateNormal(FarSurface, 1.e32, FarNormal));
+	const FHitResult BeforeOverflow = Hit;
+	TestFalse(TEXT("Reject distance that cannot fit in FHitResult"), HugeScene.Raycast(
+		FVector::ZeroVector, FVector(1, 0, 0), 5.e38, 1.e32, 10, Hit));
+	TestTrue(TEXT("Unrepresentable hit preserves output"), Hit.Location.Equals(BeforeOverflow.Location)
+		&& Hit.Distance == BeforeOverflow.Distance);
 	return true;
 }
 
@@ -93,7 +158,7 @@ bool FSDFieldCapsuleTest::RunTest(const FString& Parameters)
 
 	FSDFieldRayHit Hit;
 	TestTrue(TEXT("Ray hits capsule cap"), Scene.Raycast(FVector(0, 0, 10), FVector(0, 0, -1), 10, 0.001, 100, Hit));
-	TestTrue(TEXT("Capsule cap hit"), FMath::IsNearlyEqual(Hit.Position.Z, 5.0, 0.01));
+	TestTrue(TEXT("Capsule cap hit"), FMath::IsNearlyEqual(Hit.Location.Z, 5.0, 0.01));
 
 	Capsule.Transform = FTransform(FRotator(90, 0, 0), FVector(20, 0, 0), FVector(2, 1, 1));
 	TestTrue(TEXT("Transform capsule"), Scene.UpdateEdit(0, Capsule));
@@ -286,6 +351,114 @@ bool FSDFieldSpatialIndexTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Remove indexed edit"), OverlapScene.RemoveEdit(0));
 	TestTrue(TEXT("Query after removal"), OverlapScene.FindOverlappingEdits(Query, Indices));
 	TestTrue(TEXT("Index rebuilt after removal"), Indices.Num() == 1 && Indices[0] == 0);
+	const TArray<FSDFieldSpatialNode>& Nodes = Scene.GetSpatialNodes();
+	for (int32 Index = 0; Index < Nodes.Num(); ++Index)
+	{
+		const FSDFieldSpatialNode& Node = Nodes[Index];
+		const bool bValidEscape = Node.Escape > Index && Node.Escape <= Nodes.Num();
+		const bool bValidChildren = Node.EditIndex != INDEX_NONE ? Node.Escape == Index + 1
+			: Nodes.IsValidIndex(Node.Left) && Nodes.IsValidIndex(Node.Right) && Node.Left == Index + 1
+				&& Node.Right == Nodes[Node.Left].Escape && Node.Escape == Nodes[Node.Right].Escape;
+		if (!bValidEscape || !bValidChildren)
+		{
+			AddError(TEXT("Flattened BVH traversal links are invalid."));
+			break;
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldDirtyBoundsTest, "SDFieldPhysics.Scene.DirtyBounds",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSDFieldDirtyBoundsTest::RunTest(const FString& Parameters)
+{
+	TArray<FSDFieldEdit> OldEdits;
+	FSDFieldEdit Sphere;
+	Sphere.Dimensions = FVector(100);
+	OldEdits.Add(Sphere);
+	FSDFieldEdit Cut;
+	Cut.Shape = ESDFieldShape::Box;
+	Cut.Operation = ESDFieldOperation::Difference;
+	Cut.Dimensions = FVector(20, 15, 30);
+	Cut.Transform = FTransform(FRotator(20, 35, 10), FVector(30, 0, 0), FVector(0.5, 2, 1));
+	OldEdits.Add(Cut);
+	FSDFieldEdit Intersection;
+	Intersection.Shape = ESDFieldShape::Capsule;
+	Intersection.Operation = ESDFieldOperation::Intersection;
+	Intersection.Dimensions = FVector(80, 0, 120);
+	OldEdits.Add(Intersection);
+	TArray<FSDFieldEdit> NewEdits = OldEdits;
+	NewEdits[1].Transform.SetLocation(FVector(40, 20, -10));
+	FSDFieldScene OldScene;
+	FSDFieldScene NewScene;
+	TestTrue(TEXT("Create old scene"), OldScene.SetEdits(OldEdits));
+	TestTrue(TEXT("Create changed scene"), NewScene.SetEdits(NewEdits));
+	constexpr double Band = 20.0;
+	TArray<FBox> Dirty;
+	TestTrue(TEXT("Same-operation change has bounded influence"), SDFieldChanges::FindDirtyBounds(OldEdits, NewEdits, Band, Dirty));
+	FRandomStream Random(318);
+	int32 CheckedPoints = 0;
+	for (int32 Index = 0; Index < 2000; ++Index)
+	{
+		const FVector Point(Random.FRandRange(-400, 400), Random.FRandRange(-400, 400), Random.FRandRange(-400, 400));
+		if (Dirty.ContainsByPredicate([&Point](const FBox& Box) { return Box.IsInsideOrOn(Point); }))
+		{
+			continue;
+		}
+		double OldDistance = 0.0, NewDistance = 0.0;
+		if (!OldScene.Evaluate(Point, OldDistance) || !NewScene.Evaluate(Point, NewDistance)
+			|| !FMath::IsNearlyEqual(FMath::Clamp(OldDistance, -Band, Band), FMath::Clamp(NewDistance, -Band, Band), 1.e-7))
+		{
+			AddError(TEXT("An unmarked point changed its saturated distance."));
+			break;
+		}
+		++CheckedPoints;
+	}
+	TestTrue(TEXT("Test sampled unmarked points"), CheckedPoints > 100);
+	NewEdits[1].Operation = ESDFieldOperation::Intersection;
+	TestFalse(TEXT("Changing the operation requires global invalidation"),
+		SDFieldChanges::FindDirtyBounds(OldEdits, NewEdits, Band, Dirty));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldSpatialRayTest, "SDFieldPhysics.Scene.SpatialRay",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSDFieldSpatialRayTest::RunTest(const FString& Parameters)
+{
+	FSDFieldScene Scene;
+	FSDFieldEdit Sphere;
+	Sphere.Dimensions = FVector(10);
+	TestTrue(TEXT("Add ray sphere"), Scene.AddEdit(Sphere));
+	FSDFieldEdit Box;
+	Box.Shape = ESDFieldShape::Box;
+	Box.Dimensions = FVector(2, 3, 4);
+	Box.Transform = FTransform(FRotator(0, 45, 0), FVector(60, 0, 0));
+	TestTrue(TEXT("Add ray box"), Scene.AddEdit(Box));
+	FSDFieldEdit Capsule;
+	Capsule.Shape = ESDFieldShape::Capsule;
+	Capsule.Dimensions = FVector(2, 0, 5);
+	Capsule.Transform = FTransform(FRotator(90, 0, 0), FVector(30, 0, 0), FVector(1.5, 1, 1));
+	TestTrue(TEXT("Add ray capsule"), Scene.AddEdit(Capsule));
+	TArray<int32> Nodes;
+	TArray<int32> Hits;
+	TestTrue(TEXT("Trace BVH"), Scene.TraceSpatialRay(FVector(-20, 0, 0), FVector(2, 0, 0), 60, Nodes, Hits));
+	TestTrue(TEXT("Sphere and transformed capsule hit in edit order"), Hits.Num() == 2 && Hits[0] == 0 && Hits[1] == 2);
+	TestTrue(TEXT("Visited BVH nodes reported"), Nodes.Num() >= 3);
+	TestTrue(TEXT("Trace bounding-box false positive"), Scene.TraceSpatialRay(FVector(-20, 9, 9), FVector(1, 0, 0), 40, Nodes, Hits));
+	TestTrue(TEXT("Bounding box visited"), !Nodes.IsEmpty());
+	TestTrue(TEXT("Exact sphere test rejects corner miss"), Hits.IsEmpty());
+	TestTrue(TEXT("Trace from inside sphere"), Scene.TraceSpatialRay(FVector::ZeroVector, FVector(1, 0, 0), 0, Nodes, Hits));
+	TestTrue(TEXT("Inside origin hits sphere"), Hits.Num() == 1 && Hits[0] == 0);
+	TestFalse(TEXT("Reject zero direction"), Scene.TraceSpatialRay(FVector::ZeroVector, FVector::ZeroVector, 10, Nodes, Hits));
+	USDFieldDebugComponent* Preview = NewObject<USDFieldDebugComponent>();
+	Preview->UpdateSpatialDebug(Scene, false, true, FVector(-20, 0, 0), FVector(1, 0, 0), 60);
+	TestTrue(TEXT("Ray debug displays a ray"), Preview->HasDebugRay());
+	TestTrue(TEXT("Ray debug highlights exact shape hits"), Preview->GetDebugBoxes().ContainsByPredicate(
+		[](const FSDFieldDebugBox& Item) { return Item.Color == FColor::Yellow; }));
+	Preview->UpdateSpatialDebug(Scene, false, false, FVector::ZeroVector, FVector(1, 0, 0), 0);
+	TestTrue(TEXT("Ray debug can be cleared"), !Preview->HasDebugRay() && Preview->GetDebugBoxes().IsEmpty());
 	return true;
 }
 
@@ -338,34 +511,34 @@ bool FSDFieldClipmapTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Add clipmap sphere"), Scene.AddEdit(Sphere));
 	TArray<FSDFieldClipmapRequest> Clears;
 	TArray<FSDFieldClipmapRequest> Builds;
-	Clipmap.TakeUpdates(Scene, 2, Clears, Builds);
+	TestTrue(TEXT("Schedule initial updates"), Clipmap.TakeUpdates(Scene, 2, Clears, Builds));
 	TestEqual(TEXT("Initially invalidate every slot"), Clears.Num(), 128);
 	TestEqual(TEXT("Build budget is enforced"), Builds.Num(), 2);
 	TestTrue(TEXT("Work remains after budget"), Clipmap.GetPendingBuildCount() > 0);
-	Clipmap.TakeUpdates(Scene, 128, Clears, Builds);
+	TestTrue(TEXT("Drain initial updates"), Clipmap.TakeUpdates(Scene, 128, Clears, Builds));
 	TestEqual(TEXT("Already invalidated slots are not cleared again"), Clears.Num(), 0);
 	TestEqual(TEXT("Initial candidate work drained"), Clipmap.GetPendingBuildCount(), 0);
 
 	TestTrue(TEXT("Move one fine brick"), Clipmap.MoveCenter(FVector(4, 0, 0)));
-	Clipmap.TakeUpdates(Scene, 128, Clears, Builds);
+	TestTrue(TEXT("Schedule scrolled updates"), Clipmap.TakeUpdates(Scene, 128, Clears, Builds));
 	TestEqual(TEXT("Only one fine-level slab is invalidated"), Clears.Num(), 16);
 	TestEqual(TEXT("Empty incoming slab needs no build"), Builds.Num(), 0);
 	TestTrue(TEXT("Sub-brick movement"), Clipmap.MoveCenter(FVector(4.5, 0, 0)));
-	Clipmap.TakeUpdates(Scene, 128, Clears, Builds);
+	TestTrue(TEXT("Schedule sub-brick movement"), Clipmap.TakeUpdates(Scene, 128, Clears, Builds));
 	TestEqual(TEXT("Sub-brick movement reuses slots"), Clears.Num(), 0);
 
 	TArray<FSDFieldEdit> OldEdits = Scene.GetEdits();
 	Sphere.Transform.SetLocation(FVector(1, 0, 0));
 	TestTrue(TEXT("Move clipmap edit"), Scene.UpdateEdit(0, Sphere));
 	Clipmap.MarkSceneChanges(OldEdits, Scene.GetEdits());
-	Clipmap.TakeUpdates(Scene, 128, Clears, Builds);
+	TestTrue(TEXT("Schedule local edit updates"), Clipmap.TakeUpdates(Scene, 128, Clears, Builds));
 	TestTrue(TEXT("Local edit invalidates some but not all slots"), Clears.Num() > 0 && Clears.Num() < 128);
 	TestTrue(TEXT("Changed surface rebuilt"), Builds.Num() > 0);
 	OldEdits = Scene.GetEdits();
 	Sphere.Operation = ESDFieldOperation::Intersection;
 	TestTrue(TEXT("Change clipmap operation"), Scene.UpdateEdit(0, Sphere));
 	Clipmap.MarkSceneChanges(OldEdits, Scene.GetEdits());
-	Clipmap.TakeUpdates(Scene, 128, Clears, Builds);
+	TestTrue(TEXT("Schedule operation updates"), Clipmap.TakeUpdates(Scene, 128, Clears, Builds));
 	TestEqual(TEXT("Changing operation invalidates the entire clipmap"), Clears.Num(), 128);
 	return true;
 }

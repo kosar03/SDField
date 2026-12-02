@@ -10,12 +10,12 @@ struct FSDFieldCollisionMesh;
 
 struct FSDFieldCollisionSettings
 {
-	double CellSize = 25.0;
-	int32 CellsPerChunk = 16;
-	double Radius = 5000.0;
-	int32 MaxChunks = 1024;
-	int32 MaxConcurrentBuilds = 2;
-	int32 MaxBuildsPerFrame = 2;
+	double 		CellSize = 25.0;
+	int32 		CellsPerChunk = 16;
+	double 		Radius = 5000.0;
+	int32 		MaxChunks = 1024;
+	int32 		MaxConcurrentBuilds = 2;
+	int32 		MaxBuildsPerFrame = 2;
 };
 
 UCLASS(ClassGroup = (SDField), HideCategories = (Rendering, Collision))
@@ -31,6 +31,7 @@ public:
 	void Disable();
 	int32 GetChunkCount() const;
 	int32 GetPendingChunkCount() const;
+	bool IsWithinCoverage(const FVector& WorldPosition, double Radius) const;
 	bool IsReadyAround(const FVector& WorldPosition, double Radius) const;
 	FString GetStatusDescription() const;
 
@@ -38,11 +39,11 @@ public:
 	virtual void OnUnregister() override;
 
 private:
-	struct FState;
+	struct 								FState;
 	void CompleteChunk(FIntVector Chunk, uint64 Version, bool bSuccess, FSDFieldCollisionMesh&& Mesh, FString&& Error);
 	void RemoveChunk(const FIntVector& Chunk);
 
-	TSharedPtr<FState> State;
+	TSharedPtr<FState> 					State;
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UProceduralMeshComponent>> CollisionMeshes;
 };

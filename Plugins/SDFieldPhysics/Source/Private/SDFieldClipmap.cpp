@@ -156,9 +156,13 @@ void FSDFieldClipmap::MarkSceneChanges(const TArray<FSDFieldEdit>& OldEdits, con
 	}
 }
 
-void FSDFieldClipmap::TakeUpdates(const FSDFieldScene& Scene, int32 MaxBuilds,
+bool FSDFieldClipmap::TakeUpdates(const FSDFieldScene& Scene, int32 MaxBuilds,
 	TArray<FSDFieldClipmapRequest>& OutClears, TArray<FSDFieldClipmapRequest>& OutBuilds)
 {
+	if (Slots.IsEmpty() || MaxBuilds < 0)
+	{
+		return false;
+	}
 	OutClears.Reset();
 	OutBuilds.Reset();
 	TArray<int32> Candidates;
@@ -183,7 +187,8 @@ void FSDFieldClipmap::TakeUpdates(const FSDFieldScene& Scene, int32 MaxBuilds,
 			}
 			if (!Scene.FindOverlappingEdits(GetBrickBounds(Slot.Brick, Level), Candidates))
 			{
-				continue;
+				MarkAllDirty();
+				return false;
 			}
 			if (Candidates.IsEmpty())
 			{
@@ -196,6 +201,7 @@ void FSDFieldClipmap::TakeUpdates(const FSDFieldScene& Scene, int32 MaxBuilds,
 			}
 		}
 	}
+	return true;
 }
 
 void FSDFieldClipmap::Retry(const FSDFieldClipmapRequest& Request)

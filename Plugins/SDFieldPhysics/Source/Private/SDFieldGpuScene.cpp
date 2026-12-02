@@ -13,6 +13,10 @@
 #include "SceneView.h"
 #include "ShaderParameterStruct.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
+
 DEFINE_LOG_CATEGORY_STATIC(LogSDFieldGpu, Log, All);
 
 namespace SDFieldGpu
@@ -156,6 +160,27 @@ class FSDFieldBuildBricksCS : public FGlobalShader
 };
 IMPLEMENT_GLOBAL_SHADER(FSDFieldBuildBricksCS, "/Plugin/SDFieldPhysics/Private/SDFieldBrickCache.usf", "BuildBricksCS", SF_Compute);
 
+#if WITH_DEV_AUTOMATION_TESTS
+class FSDFieldEvaluateTestCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FSDFieldEvaluateTestCS);
+	SHADER_USE_PARAMETER_STRUCT(FSDFieldEvaluateTestCS, FGlobalShader);
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FSDFieldGpuEdit>, Edits)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FSDFieldGpuNode>, Nodes)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, TestPoints)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, TestDistances)
+		SHADER_PARAMETER(uint32, NodeCount)
+		SHADER_PARAMETER(uint32, TestPointCount)
+	END_SHADER_PARAMETER_STRUCT()
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FSDFieldEvaluateTestCS, "/Plugin/SDFieldPhysics/Private/SDFieldBrickCache.usf", "EvaluateTestPointsCS", SF_Compute);
+#endif
+
 class FSDFieldRaymarchPS : public FGlobalShader
 {
 	DECLARE_GLOBAL_SHADER(FSDFieldRaymarchPS);
@@ -190,6 +215,135 @@ class FSDFieldRaymarchPS : public FGlobalShader
 };
 IMPLEMENT_GLOBAL_SHADER(FSDFieldRaymarchPS, "/Plugin/SDFieldPhysics/Private/SDFieldRaymarch.usf", "MainPS", SF_Pixel);
 
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldGpuEvaluationTest, "SDFieldPhysics.GPU.Evaluation",
+	EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FSDFieldGpuEvaluationTest::RunTest(const FString& Parameters)
+{
+	if (GUsingNullRHI || GMaxRHIFeatureLevel < ERHIFeatureLevel::SM5)
+	{
+		AddError(TEXT("A GPU with SM5 support is required for SDF shader evaluation."));
+		return false;
+	}
+	const FVector Anchor(1000, -500, 300);
+	FSDFieldScene TestScene;
+	for (int32 Index = 0; Index < 24; ++Index)
+	{
+		FSDFieldEdit Edit;
+		Edit.Shape = static_cast<ESDFieldShape>(Index % 3);
+		Edit.Operation = Index == 1 ? ESDFieldOperation::Difference
+			: Index == 2 ? ESDFieldOperation::Intersection : ESDFieldOperation::Union;
+		Edit.Dimensions = FVector(20, 15, 35);
+		const FVector Offset = Index < 3 ? FVector(Index * 15 - 15, 0, 0)
+			: FVector(Index * 35 + 400, (Index % 4) * 55 - 80, (Index % 3) * 40 - 40);
+		Edit.Transform = FTransform(FRotator(Index * 11.0, Index * 17.0, Index * 5.0), Anchor + Offset,
+			FVector(1.0, 0.6 + (Index % 3) * 0.4, Index % 2 == 0 ? -1.5 : 1.5));
+		if (Index == 0) Edit.Dimensions = FVector(150);
+		if (Index == 1) Edit.Dimensions = FVector(35, 40, 45);
+		if (Index == 2) Edit.Dimensions = FVector(120, 0, 180);
+		if (!TestScene.AddEdit(Edit))
+		{
+			AddError(TEXT("Could not construct GPU reference scene."));
+			return false;
+		}
+	}
+	TArray<SDFieldGpu::FEdit> Edits;
+	TArray<SDFieldGpu::FNode> Nodes;
+	FBox Bounds;
+	if (!SDFieldGpu::BuildUpload(TestScene, Anchor, 2000.0, Edits, Nodes, Bounds))
+	{
+		AddError(TEXT("Could not upload GPU reference scene."));
+		return false;
+	}
+	FRandomStream Random(715);
+	TArray<FVector4f> Points;
+	TArray<double> Expected;
+	constexpr float Band = 80.0f;
+	int32 NegativeSamples = 0;
+	int32 PositiveSamples = 0;
+	for (int32 Index = 0; Index < 256; ++Index)
+	{
+		const FVector Point = Anchor + FVector(Random.FRandRange(-180, 180), Random.FRandRange(-180, 180),
+			Random.FRandRange(-180, 180));
+		double Distance = 0.0;
+		if (!TestScene.Evaluate(Point, Distance))
+		{
+			AddError(TEXT("Could not evaluate GPU reference point."));
+			return false;
+		}
+		Points.Add(FVector4f(FVector3f(Point - Anchor), Band));
+		Expected.Add(FMath::Clamp(Distance, -static_cast<double>(Band), static_cast<double>(Band)));
+		NegativeSamples += Distance < 0.0 && Distance > -Band ? 1 : 0;
+		PositiveSamples += Distance > 0.0 && Distance < Band ? 1 : 0;
+	}
+	if (NegativeSamples < 5 || PositiveSamples < 5)
+	{
+		AddError(TEXT("GPU comparison scene did not exercise both sides of the surface."));
+		return false;
+	}
+	struct FReadbackResult
+	{
+		TArray<float> Distances;
+		bool bSuccess = false;
+	};
+	TSharedRef<FReadbackResult, ESPMode::ThreadSafe> Result = MakeShared<FReadbackResult, ESPMode::ThreadSafe>();
+	ENQUEUE_RENDER_COMMAND(TestSDFieldGpuEvaluation)(
+		[Result, Edits = MoveTemp(Edits), Nodes = MoveTemp(Nodes), Points = MoveTemp(Points)]
+		(FRHICommandListImmediate& RHICmdList) mutable
+		{
+			FRDGBuilder GraphBuilder(RHICmdList);
+			const int32 Count = Points.Num();
+			const int32 NodeCount = Nodes.Num();
+			FRDGBufferRef EditBuffer = CreateStructuredBuffer(GraphBuilder, TEXT("SDField.TestEdits"), MoveTemp(Edits));
+			FRDGBufferRef NodeBuffer = CreateStructuredBuffer(GraphBuilder, TEXT("SDField.TestNodes"), MoveTemp(Nodes));
+			FRDGBufferRef PointBuffer = CreateStructuredBuffer(GraphBuilder, TEXT("SDField.TestPoints"), MoveTemp(Points));
+			FRDGBufferRef Distances = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(float), Count),
+				TEXT("SDField.TestDistances"));
+			FSDFieldEvaluateTestCS::FParameters* ShaderParameters = GraphBuilder.AllocParameters<FSDFieldEvaluateTestCS::FParameters>();
+			ShaderParameters->Edits = GraphBuilder.CreateSRV(EditBuffer);
+			ShaderParameters->Nodes = GraphBuilder.CreateSRV(NodeBuffer);
+			ShaderParameters->TestPoints = GraphBuilder.CreateSRV(PointBuffer);
+			ShaderParameters->TestDistances = GraphBuilder.CreateUAV(Distances);
+			ShaderParameters->NodeCount = NodeCount;
+			ShaderParameters->TestPointCount = Count;
+			TShaderMapRef<FSDFieldEvaluateTestCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("SDField.TestEvaluate"), Shader, ShaderParameters,
+				FIntVector(FMath::DivideAndRoundUp(Count, 64), 1, 1));
+			FRHIGPUBufferReadback Readback(TEXT("SDField.TestReadback"));
+			AddEnqueueCopyPass(GraphBuilder, &Readback, Distances, Count * sizeof(float));
+			GraphBuilder.Execute();
+			RHICmdList.BlockUntilGPUIdle();
+			if (Readback.IsReady())
+			{
+				const float* Values = static_cast<const float*>(Readback.Lock(Count * sizeof(float)));
+				if (Values)
+				{
+					Result->Distances.Append(Values, Count);
+					Readback.Unlock();
+					Result->bSuccess = true;
+				}
+			}
+		});
+	FlushRenderingCommands();
+	if (!Result->bSuccess || Result->Distances.Num() != Expected.Num())
+	{
+		AddError(TEXT("GPU SDF readback failed."));
+		return false;
+	}
+	for (int32 Index = 0; Index < Expected.Num(); ++Index)
+	{
+		if (!FMath::IsNearlyEqual(static_cast<double>(Result->Distances[Index]), Expected[Index], 0.01))
+		{
+			AddError(FString::Printf(TEXT("GPU SDF sample %d differs: %g vs %g."),
+				Index, Result->Distances[Index], Expected[Index]));
+			break;
+		}
+	}
+	return true;
+}
+#endif
+
 struct FSDFieldGpuScene::FViewCache
 {
 	struct FPendingReadback
@@ -205,6 +359,8 @@ struct FSDFieldGpuScene::FViewCache
 	TArray<FPendingReadback> Readbacks;
 	uint64 LastSeenFrame = 0;
 	bool bReportedOverflow = false;
+	bool bReportedInvalidCamera = false;
+	bool bReportedInvalidScene = false;
 };
 
 FSDFieldGpuScene::FSDFieldGpuScene(const FAutoRegister& AutoRegister, UWorld* World)
@@ -251,6 +407,7 @@ void FSDFieldGpuScene::SetState_RenderThread(FSDFieldScene&& NewScene, const FTr
 	if (!bEnabled || !SDFieldGpu::SameLayout(Settings, NewSettings))
 	{
 		Views.Reset();
+		bReportedUnsupported = false;
 	}
 	else
 	{
@@ -269,9 +426,17 @@ void FSDFieldGpuScene::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder
 	const FPostProcessingInputs& Inputs)
 {
 	check(IsInRenderingThread());
-	if (!bEnabled || Scene.GetEdits().IsEmpty() || View.bIsSceneCapture || View.bIsReflectionCapture
-		|| View.GetFeatureLevel() < ERHIFeatureLevel::SM5 || !Inputs.SceneTextures)
+	if (!bEnabled || Scene.GetEdits().IsEmpty() || View.bIsSceneCapture || View.bIsReflectionCapture)
 	{
+		return;
+	}
+	if (View.GetFeatureLevel() < ERHIFeatureLevel::SM5 || !Inputs.SceneTextures)
+	{
+		if (!bReportedUnsupported)
+		{
+			UE_LOG(LogSDFieldGpu, Warning, TEXT("SDF rendering requires SM5 and deferred scene textures."));
+			bReportedUnsupported = true;
+		}
 		return;
 	}
 	FRDGTextureRef SceneColor = (*Inputs.SceneTextures)->SceneColorTexture;
@@ -279,6 +444,11 @@ void FSDFieldGpuScene::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder
 	if (!SceneColor || !SceneDepth || !EnumHasAnyFlags(SceneDepth->Desc.Flags, TexCreate_DepthStencilTargetable)
 		|| SceneDepth->Desc.NumSamples != 1 || SceneColor->Desc.NumSamples != 1)
 	{
+		if (!bReportedUnsupported)
+		{
+			UE_LOG(LogSDFieldGpu, Warning, TEXT("SDF rendering requires single-sample, writable scene color and depth."));
+			bReportedUnsupported = true;
+		}
 		return;
 	}
 	const uint32 ViewKey = View.GetViewKey();
@@ -298,9 +468,14 @@ void FSDFieldGpuScene::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder
 	const FVector Anchor = ActorTransform.InverseTransformPosition(View.ViewLocation);
 	if (!Cache.Clipmap.MoveCenter(Anchor))
 	{
-		UE_LOG(LogSDFieldGpu, Error, TEXT("Camera is outside the supported SDF clipmap coordinate range."));
+		if (!Cache.bReportedInvalidCamera)
+		{
+			UE_LOG(LogSDFieldGpu, Error, TEXT("Camera is outside the supported SDF clipmap coordinate range."));
+			Cache.bReportedInvalidCamera = true;
+		}
 		return;
 	}
+	Cache.bReportedInvalidCamera = false;
 	for (int32 Index = Cache.Readbacks.Num() - 1; Index >= 0; --Index)
 	{
 		FViewCache::FPendingReadback& Pending = Cache.Readbacks[Index];
@@ -331,16 +506,34 @@ void FSDFieldGpuScene::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder
 		Cache.Readbacks.RemoveAtSwap(Index);
 	}
 
-	TArray<SDFieldGpu::FEdit> Edits;
-	TArray<SDFieldGpu::FNode> Nodes;
-	FBox SceneBounds;
-	const double ClipExtent = Settings.Clipmap.CellSize * 4.0 * Settings.Clipmap.BricksPerAxis
-		* (1 << (Settings.Clipmap.Levels - 1));
-	if (!SDFieldGpu::BuildUpload(Scene, Anchor, ClipExtent, Edits, Nodes, SceneBounds))
+	const TArray<FSDFieldSpatialNode>& SpatialNodes = Scene.GetSpatialNodes();
+	if (SpatialNodes.IsEmpty() || !SpatialNodes[0].bBoundsUsable)
 	{
-		UE_LOG(LogSDFieldGpu, Error, TEXT("SDF scene is outside the supported GPU numeric range."));
+		if (!Cache.bReportedInvalidScene)
+		{
+			UE_LOG(LogSDFieldGpu, Error, TEXT("SDF scene bounds are outside the supported GPU numeric range."));
+			Cache.bReportedInvalidScene = true;
+		}
 		return;
 	}
+	FBox SceneBounds = SpatialNodes[0].Bounds;
+	TArray<SDFieldGpu::FEdit> Edits;
+	TArray<SDFieldGpu::FNode> Nodes;
+	if (Cache.Readbacks.Num() < 4 && Cache.Clipmap.GetPendingBuildCount() > 0)
+	{
+		const double ClipExtent = Settings.Clipmap.CellSize * 4.0 * Settings.Clipmap.BricksPerAxis
+			* (1 << (Settings.Clipmap.Levels - 1));
+		if (!SDFieldGpu::BuildUpload(Scene, Anchor, ClipExtent, Edits, Nodes, SceneBounds))
+		{
+			if (!Cache.bReportedInvalidScene)
+			{
+				UE_LOG(LogSDFieldGpu, Error, TEXT("SDF scene is outside the supported GPU numeric range."));
+				Cache.bReportedInvalidScene = true;
+			}
+			return;
+		}
+	}
+	Cache.bReportedInvalidScene = false;
 	const int32 N = Settings.Clipmap.BricksPerAxis;
 	const int32 AtlasDepth = FMath::DivideAndRoundUp(Settings.MaxBricks, 256) * 5;
 	FRDGTextureRef Indirection;
@@ -373,7 +566,11 @@ void FSDFieldGpuScene::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder
 
 	TArray<FSDFieldClipmapRequest> Clears;
 	TArray<FSDFieldClipmapRequest> Builds;
-	Cache.Clipmap.TakeUpdates(Scene, Cache.Readbacks.Num() < 4 ? Settings.MaxUpdatesPerFrame : 0, Clears, Builds);
+	if (!Cache.Clipmap.TakeUpdates(Scene, Cache.Readbacks.Num() < 4 ? Settings.MaxUpdatesPerFrame : 0, Clears, Builds))
+	{
+		UE_LOG(LogSDFieldGpu, Error, TEXT("Failed to schedule SDF clipmap updates."));
+		return;
+	}
 	FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(View.GetFeatureLevel());
 	if (!Clears.IsEmpty())
 	{

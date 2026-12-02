@@ -13,6 +13,110 @@ namespace
 	{
 		return X + 5 * (Y + 5 * Z);
 	}
+
+	bool RayIntersectsBox(const FBox& Box, const FVector& Origin, const FVector& Direction, double MaxDistance)
+	{
+		double Near = 0.0;
+		double Far = MaxDistance;
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			if (Direction[Axis] == 0.0)
+			{
+				if (Origin[Axis] < Box.Min[Axis] || Origin[Axis] > Box.Max[Axis])
+				{
+					return false;
+				}
+				continue;
+			}
+			double A = (Box.Min[Axis] - Origin[Axis]) / Direction[Axis];
+			double B = (Box.Max[Axis] - Origin[Axis]) / Direction[Axis];
+			if (A > B) Swap(A, B);
+			Near = FMath::Max(Near, A);
+			Far = FMath::Min(Far, B);
+			if (Near > Far)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool RayIntersectsPrimitive(const FSDFieldEdit& Edit, const FVector& Origin, const FVector& Direction,
+		double MaxDistance, bool& bHit)
+	{
+		const FVector O = Edit.Transform.InverseTransformPosition(Origin);
+		const FVector D = Edit.Transform.InverseTransformVector(Direction);
+		if (!IsFiniteVector(O) || !IsFiniteVector(D) || O.GetAbs().GetMax() > 1.e70
+			|| D.GetAbs().GetMax() > 1.e70 || Edit.Dimensions.GetAbs().GetMax() > 1.e70
+			|| D.SizeSquared() < std::numeric_limits<double>::min())
+		{
+			return false;
+		}
+		if (Edit.Shape == ESDFieldShape::Box)
+		{
+			bHit = RayIntersectsBox(FBox(-Edit.Dimensions, Edit.Dimensions), O, D, MaxDistance);
+			return true;
+		}
+		const double Radius = Edit.Dimensions.X;
+		const double HalfSegment = Edit.Shape == ESDFieldShape::Capsule ? Edit.Dimensions.Z - Radius : 0.0;
+		const FVector Closest(0, 0, FMath::Clamp(O.Z, -HalfSegment, HalfSegment));
+		if ((O - Closest).SizeSquared() <= Radius * Radius)
+		{
+			bHit = true;
+			return true;
+		}
+		bHit = false;
+		auto CheckSphere = [&O, &D, Radius, HalfSegment, MaxDistance, &bHit](double CenterZ, bool bCheckCap)
+		{
+			const FVector Offset = O - FVector(0, 0, CenterZ);
+			const double A = D.SizeSquared();
+			const double B = FVector::DotProduct(Offset, D);
+			const double C = Offset.SizeSquared() - Radius * Radius;
+			const double Discriminant = B * B - A * C;
+			if (Discriminant < 0.0)
+			{
+				return;
+			}
+			const double Root = FMath::Sqrt(Discriminant);
+			const double Times[2] = {(-B - Root) / A, (-B + Root) / A};
+			for (double Time : Times)
+			{
+				const double Z = O.Z + D.Z * Time;
+				if (Time >= 0.0 && Time <= MaxDistance
+					&& (!bCheckCap || (CenterZ > 0.0 ? Z >= HalfSegment : Z <= -HalfSegment)))
+				{
+					bHit = true;
+				}
+			}
+		};
+		if (Edit.Shape == ESDFieldShape::Sphere || HalfSegment == 0.0)
+		{
+			CheckSphere(0.0, false);
+			return true;
+		}
+		const double A = D.X * D.X + D.Y * D.Y;
+		if (A > std::numeric_limits<double>::min())
+		{
+			const double B = O.X * D.X + O.Y * D.Y;
+			const double C = O.X * O.X + O.Y * O.Y - Radius * Radius;
+			const double Discriminant = B * B - A * C;
+			if (Discriminant >= 0.0)
+			{
+				const double Root = FMath::Sqrt(Discriminant);
+				const double Times[2] = {(-B - Root) / A, (-B + Root) / A};
+				for (double Time : Times)
+				{
+					if (Time >= 0.0 && Time <= MaxDistance && FMath::Abs(O.Z + D.Z * Time) <= HalfSegment)
+					{
+						bHit = true;
+					}
+				}
+			}
+		}
+		CheckSphere(HalfSegment, true);
+		CheckSphere(-HalfSegment, true);
+		return true;
+	}
 }
 
 bool FSDFieldScene::IsValidEdit(const FSDFieldEdit& Edit)
@@ -240,6 +344,59 @@ bool FSDFieldScene::FindOverlappingEdits(const FBox& Bounds, TArray<int32>& OutI
 	return true;
 }
 
+bool FSDFieldScene::TraceSpatialRay(const FVector& Origin, const FVector& Direction, double MaxDistance,
+	TArray<int32>& OutNodes, TArray<int32>& OutEditHits) const
+{
+	const double DirectionLength = Direction.Size();
+	if (!IsFiniteVector(Origin) || !IsFiniteVector(Direction) || !FMath::IsFinite(DirectionLength)
+		|| DirectionLength <= UE_SMALL_NUMBER || !FMath::IsFinite(MaxDistance) || MaxDistance < 0.0)
+	{
+		return false;
+	}
+	const FVector UnitDirection = Direction / DirectionLength;
+	if (!IsFiniteVector(Origin + UnitDirection * MaxDistance))
+	{
+		return false;
+	}
+	TArray<int32> Nodes;
+	TArray<int32> Hits;
+	TArray<int32, TInlineAllocator<64>> Stack;
+	if (!SpatialNodes.IsEmpty())
+	{
+		Stack.Add(0);
+	}
+	while (!Stack.IsEmpty())
+	{
+		const int32 NodeIndex = Stack.Pop(EAllowShrinking::No);
+		const FSDFieldSpatialNode& Node = SpatialNodes[NodeIndex];
+		if (Node.bBoundsUsable && !RayIntersectsBox(Node.Bounds, Origin, UnitDirection, MaxDistance))
+		{
+			continue;
+		}
+		Nodes.Add(NodeIndex);
+		if (Node.EditIndex != INDEX_NONE)
+		{
+			bool bHit = false;
+			if (!RayIntersectsPrimitive(Edits[Node.EditIndex], Origin, UnitDirection, MaxDistance, bHit))
+			{
+				return false;
+			}
+			if (bHit)
+			{
+				Hits.Add(Node.EditIndex);
+			}
+		}
+		else
+		{
+			Stack.Add(Node.Right);
+			Stack.Add(Node.Left);
+		}
+	}
+	OutNodes = MoveTemp(Nodes);
+	OutEditHits = MoveTemp(Hits);
+	return true;
+}
+
 double FSDFieldScene::EvaluateEdit(const FSDFieldEdit& Edit, const FVector& Position)
 {
 	const FVector Local = Edit.Transform.InverseTransformPosition(Position);
@@ -361,6 +518,11 @@ bool FSDFieldScene::Raycast(const FVector& Origin, const FVector& Direction, dou
 		return false;
 	}
 	const FVector UnitDirection = Direction.GetSafeNormal();
+	const FVector TraceEnd = Origin + UnitDirection * MaxDistance;
+	if (UnitDirection.IsNearlyZero() || !IsFiniteVector(UnitDirection) || !IsFiniteVector(TraceEnd))
+	{
+		return false;
+	}
 	double Travel = 0.0;
 	for (int32 Step = 0; Step < MaxSteps; ++Step)
 	{
@@ -377,9 +539,25 @@ bool FSDFieldScene::Raycast(const FVector& Origin, const FVector& Direction, dou
 			{
 				return false;
 			}
-			OutHit.Position = Position;
-			OutHit.Normal = Normal;
-			OutHit.Distance = Travel;
+			if (Travel > MAX_flt)
+			{
+				return false;
+			}
+			FSDFieldRayHit Hit;
+			Hit.bBlockingHit = true;
+			Hit.bStartPenetrating = Travel == 0.0 && Distance < 0.0;
+			Hit.Time = MaxDistance > 0.0 ? static_cast<float>(FMath::Clamp(Travel / MaxDistance, 0.0, 1.0)) : 0.0f;
+			Hit.Distance = static_cast<float>(Travel);
+			Hit.Location = Position;
+			Hit.ImpactPoint = Position;
+			Hit.Normal = Normal;
+			Hit.ImpactNormal = Normal;
+			Hit.TraceStart = Origin;
+			Hit.TraceEnd = TraceEnd;
+			Hit.FaceIndex = INDEX_NONE;
+			Hit.Item = INDEX_NONE;
+			// A conservative SDF estimate cannot provide a reliable depenetration distance.
+			OutHit = MoveTemp(Hit);
 			return true;
 		}
 		if (Distance > MaxDistance - Travel)

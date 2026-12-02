@@ -8,6 +8,7 @@
 #include "Components/ShapeComponent.h"
 #include "Components/SphereComponent.h"
 #include "MeshElementCollector.h"
+#include "ProceduralMeshComponent.h"
 #include "PrimitiveDrawingUtils.h"
 #include "PrimitiveSceneProxy.h"
 #include "PrimitiveViewRelevance.h"
@@ -23,6 +24,44 @@ namespace SDFieldPreview
 			&& Scale.X > UE_SMALL_NUMBER && Scale.Y > UE_SMALL_NUMBER && Scale.Z > UE_SMALL_NUMBER
 			&& FMath::IsNearlyEqual(Scale.X, Scale.Y, 1.e-5) && FMath::IsNearlyEqual(Scale.X, Scale.Z, 1.e-5);
 	}
+
+	TArray<FVector> MakeScaledConvex(const FSDFieldEdit& Edit)
+	{
+		constexpr int32 Sides = 16;
+		constexpr int32 HemisphereSteps = 6;
+		const double Radius = Edit.Dimensions.X;
+		const double Segment = Edit.Shape == ESDFieldShape::Capsule ? Edit.Dimensions.Z - Radius : 0.0;
+		const FVector Scale = Edit.Transform.GetScale3D().GetAbs();
+		TArray<FVector> Points;
+		Points.Reserve(Sides * HemisphereSteps * 2 + 2);
+		for (int32 Sign : {-1, 1})
+		{
+			for (int32 Latitude = 0; Latitude < HemisphereSteps; ++Latitude)
+			{
+				if (Segment == 0.0 && Sign > 0 && Latitude == 0)
+				{
+					continue;
+				}
+				const double Angle = (PI * 0.5) * Latitude / HemisphereSteps;
+				const double RingRadius = Radius * FMath::Cos(Angle);
+				const double Z = Sign * (Segment + Radius * FMath::Sin(Angle));
+				for (int32 Side = 0; Side < Sides; ++Side)
+				{
+					const double Azimuth = 2.0 * PI * Side / Sides;
+					Points.Add(FVector(RingRadius * FMath::Cos(Azimuth), RingRadius * FMath::Sin(Azimuth), Z) * Scale);
+				}
+			}
+			Points.Add(FVector(0, 0, Sign * (Segment + Radius)) * Scale);
+		}
+		return Points;
+	}
+
+	FTransform MakeBodyTransform(const FSDFieldEdit& Edit, const FVector& BakedScale, const FTransform& ActorTransform)
+	{
+		FTransform Local = Edit.Transform;
+		Local.SetScale3D(Edit.Transform.GetScale3D().GetAbs() / BakedScale);
+		return Local * ActorTransform;
+	}
 }
 
 namespace
@@ -31,7 +70,9 @@ namespace
 	{
 	public:
 		FSDFieldPreviewSceneProxy(const USDFieldDebugComponent* Component, const FVector& InExtent)
-			: FPrimitiveSceneProxy(Component), Points(Component->GetSurfacePoints()), Extent(InExtent)
+			: FPrimitiveSceneProxy(Component), Points(Component->GetSurfacePoints()), Boxes(Component->GetDebugBoxes()),
+			Extent(InExtent), RayStart(Component->GetDebugRayStart()), RayEnd(Component->GetDebugRayEnd()),
+			bDrawRay(Component->HasDebugRay())
 		{
 			bWillEverBeLit = false;
 		}
@@ -60,6 +101,17 @@ namespace
 				{
 					PDI->DrawPoint(Transform.TransformPosition(Point), FLinearColor(0.0f, 0.8f, 1.0f), 5.0f, SDPG_World);
 				}
+				for (const FSDFieldDebugBox& Box : Boxes)
+				{
+					DrawOrientedWireBox(PDI, Transform.TransformPosition(Box.Bounds.GetCenter()),
+						Transform.GetScaledAxis(EAxis::X), Transform.GetScaledAxis(EAxis::Y),
+						Transform.GetScaledAxis(EAxis::Z), Box.Bounds.GetExtent(), FLinearColor(Box.Color), SDPG_World);
+				}
+				if (bDrawRay)
+				{
+					PDI->DrawLine(Transform.TransformPosition(RayStart), Transform.TransformPosition(RayEnd),
+						FLinearColor::Red, SDPG_World, 2.0f);
+				}
 			}
 		}
 
@@ -74,12 +126,16 @@ namespace
 
 		virtual uint32 GetMemoryFootprint() const override
 		{
-			return sizeof(*this) + FPrimitiveSceneProxy::GetAllocatedSize() + Points.GetAllocatedSize();
+			return sizeof(*this) + FPrimitiveSceneProxy::GetAllocatedSize() + Points.GetAllocatedSize() + Boxes.GetAllocatedSize();
 		}
 
 	private:
 		TArray<FVector> Points;
+		TArray<FSDFieldDebugBox> Boxes;
 		FVector Extent;
+		FVector RayStart;
+		FVector RayEnd;
+		bool bDrawRay;
 	};
 }
 
@@ -164,8 +220,51 @@ void USDFieldDebugComponent::DisableGpuScene()
 	}
 }
 
+void USDFieldDebugComponent::UpdateSpatialDebug(const FSDFieldScene& Scene, bool bShowNodes, bool bShowRay,
+	const FVector& RayOrigin, const FVector& RayDirection, double RayLength)
+{
+	if (!bShowNodes && !bShowRay && DebugBoxes.IsEmpty() && !bHasDebugRay)
+	{
+		return;
+	}
+	DebugBoxes.Reset();
+	bHasDebugRay = false;
+	TArray<int32> VisitedNodes;
+	TArray<int32> HitEdits;
+	if (bShowRay)
+	{
+		if (!Scene.TraceSpatialRay(RayOrigin, RayDirection, RayLength, VisitedNodes, HitEdits))
+		{
+			UE_LOG(LogSDFieldPreview, Error, TEXT("Invalid SDF BVH debug ray or unsupported numeric range."));
+		}
+		else
+		{
+			bHasDebugRay = true;
+			DebugRayStart = RayOrigin;
+			DebugRayEnd = RayOrigin + RayDirection.GetSafeNormal() * RayLength;
+		}
+	}
+	const TSet<int32> Visited(VisitedNodes);
+	const TSet<int32> Hits(HitEdits);
+	const TArray<FSDFieldSpatialNode>& Nodes = Scene.GetSpatialNodes();
+	for (int32 Index = 0; Index < Nodes.Num(); ++Index)
+	{
+		const FSDFieldSpatialNode& Node = Nodes[Index];
+		if (!Node.bBoundsUsable || (!bShowNodes && !Visited.Contains(Index)))
+		{
+			continue;
+		}
+		const FColor Color = Hits.Contains(Node.EditIndex) ? FColor::Yellow
+			: Visited.Contains(Index) ? FColor::Cyan : FColor(100, 100, 100);
+		DebugBoxes.Add({ Node.Bounds, Color });
+	}
+	UpdateBounds();
+	MarkRenderStateDirty();
+}
+
 bool USDFieldDebugComponent::BuildPreview(const TArray<FSDFieldEdit>& Edits, const FVector& Extent, int32 Resolution)
 {
+	const bool bReuseEmpty = Edits.IsEmpty() && SurfacePoints.IsEmpty() && PreviewExtent.Equals(Extent, 0.0);
 	SurfacePoints.Reset();
 	if (!FMath::IsFinite(Extent.X) || !FMath::IsFinite(Extent.Y) || !FMath::IsFinite(Extent.Z)
 		|| Extent.X <= 0.0 || Extent.Y <= 0.0 || Extent.Z <= 0.0 || Resolution < 2 || Resolution > 64)
@@ -173,6 +272,10 @@ bool USDFieldDebugComponent::BuildPreview(const TArray<FSDFieldEdit>& Edits, con
 		UE_LOG(LogSDFieldPreview, Error, TEXT("Preview extent must be finite and positive, and resolution must be between 2 and 64."));
 		MarkRenderStateDirty();
 		return false;
+	}
+	if (bReuseEmpty)
+	{
+		return true;
 	}
 	PreviewExtent = Extent;
 	FSDFieldScene Scene;
@@ -266,7 +369,17 @@ FPrimitiveSceneProxy* USDFieldDebugComponent::CreateSceneProxy()
 
 FBoxSphereBounds USDFieldDebugComponent::CalcBounds(const FTransform& LocalToWorld) const
 {
-	return FBoxSphereBounds(FBox(-PreviewExtent, PreviewExtent)).TransformBy(LocalToWorld);
+	FBox LocalBounds(-PreviewExtent, PreviewExtent);
+	for (const FSDFieldDebugBox& Box : DebugBoxes)
+	{
+		LocalBounds += Box.Bounds;
+	}
+	if (bHasDebugRay)
+	{
+		LocalBounds += DebugRayStart;
+		LocalBounds += DebugRayEnd;
+	}
+	return FBoxSphereBounds(LocalBounds).TransformBy(LocalToWorld);
 }
 
 ASDFieldDebugActor::ASDFieldDebugActor()
@@ -301,6 +414,7 @@ void ASDFieldDebugActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	DynamicAwaitingCollision.Reset();
 	DynamicLinearVelocity.Reset();
 	DynamicAngularVelocity.Reset();
+	DynamicBakedScale.Reset();
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -334,6 +448,7 @@ void ASDFieldDebugActor::SynchronizeDynamicBodies()
 	DynamicAwaitingCollision.SetNumZeroed(Edits.Num());
 	DynamicLinearVelocity.SetNum(Edits.Num());
 	DynamicAngularVelocity.SetNum(Edits.Num());
+	DynamicBakedScale.SetNum(Edits.Num());
 	const FVector ActorScale = GetActorScale3D();
 	const bool bActorScaleValid = SDFieldPreview::IsPositiveUniformScale(ActorScale);
 	bool bHasBodies = false;
@@ -347,13 +462,13 @@ void ASDFieldDebugActor::SynchronizeDynamicBodies()
 			continue;
 		}
 		const FVector Scale = Edit.Transform.GetScale3D();
-		const bool bScaleValid = Scale.X > UE_SMALL_NUMBER && Scale.Y > UE_SMALL_NUMBER && Scale.Z > UE_SMALL_NUMBER
-			&& (Edit.Shape == ESDFieldShape::Box
-				|| (FMath::IsNearlyEqual(Scale.X, Scale.Y, 1.e-5) && FMath::IsNearlyEqual(Scale.X, Scale.Z, 1.e-5)));
-		if (!bActorScaleValid || !bScaleValid || Edit.Dimensions.GetAbs().GetMax() > 1.0e8
+		const FVector AbsScale = Scale.GetAbs();
+		const bool bScaleValid = AbsScale.X > UE_SMALL_NUMBER && AbsScale.Y > UE_SMALL_NUMBER && AbsScale.Z > UE_SMALL_NUMBER;
+		const double MaxExtent = (Edit.Dimensions.GetAbs() * AbsScale * ActorScale.GetAbs()).GetMax();
+		if (!bActorScaleValid || !bScaleValid || !FMath::IsFinite(MaxExtent) || MaxExtent > 1.0e8
 			|| !FMath::IsFinite(Edit.MassInKg) || Edit.MassInKg <= 0.0f)
 		{
-			UE_LOG(LogSDFieldPreview, Error, TEXT("Dynamic SDF edit %d requires positive mass, dimensions <= 1e8, positive uniform actor scale, and uniform sphere/capsule scale."), Index);
+			UE_LOG(LogSDFieldPreview, Error, TEXT("Dynamic SDF edit %d requires positive mass, world extents <= 1e8, nonzero edit scale and positive uniform actor scale."), Index);
 			DestroyDynamicBody(Index);
 			DynamicDefinitions[Index] = Edit;
 			continue;
@@ -383,8 +498,18 @@ void ASDFieldDebugActor::SynchronizeDynamicBodies()
 				DynamicDefinitions[Index] = Edit;
 				continue;
 			}
-			UShapeComponent* Body = nullptr;
-			if (Edit.Shape == ESDFieldShape::Sphere)
+			const bool bUseConvex = Edit.Shape != ESDFieldShape::Box
+				&& (!FMath::IsNearlyEqual(AbsScale.X, AbsScale.Y, 1.e-5) || !FMath::IsNearlyEqual(AbsScale.X, AbsScale.Z, 1.e-5));
+			UPrimitiveComponent* Body = nullptr;
+			if (bUseConvex)
+			{
+				UProceduralMeshComponent* Convex = NewObject<UProceduralMeshComponent>(BodyActor, NAME_None, RF_Transient);
+				Convex->bUseComplexAsSimpleCollision = false;
+				Convex->bUseAsyncCooking = false;
+				Convex->AddCollisionConvexMesh(SDFieldPreview::MakeScaledConvex(Edit));
+				Body = Convex;
+			}
+			else if (Edit.Shape == ESDFieldShape::Sphere)
 			{
 				USphereComponent* Sphere = NewObject<USphereComponent>(BodyActor, NAME_None, RF_Transient);
 				Sphere->InitSphereRadius(static_cast<float>(Edit.Dimensions.X));
@@ -410,7 +535,9 @@ void ASDFieldDebugActor::SynchronizeDynamicBodies()
 			Body->SetGenerateOverlapEvents(false);
 			Body->SetHiddenInGame(true);
 			Body->RegisterComponent();
-			BodyActor->SetActorTransform(Edit.Transform * GetActorTransform(), false, nullptr, ETeleportType::TeleportPhysics);
+			DynamicBakedScale[Index] = bUseConvex ? AbsScale : FVector::OneVector;
+			BodyActor->SetActorTransform(SDFieldPreview::MakeBodyTransform(Edit, DynamicBakedScale[Index], GetActorTransform()),
+				false, nullptr, ETeleportType::TeleportPhysics);
 			DynamicActors[Index] = BodyActor;
 			DynamicAwaitingCollision[Index] = 1;
 			DynamicLinearVelocity[Index] = LinearVelocity;
@@ -418,7 +545,8 @@ void ASDFieldDebugActor::SynchronizeDynamicBodies()
 		}
 		else if (!Previous.Transform.Equals(Edit.Transform, 1.e-5))
 		{
-			DynamicActors[Index]->SetActorTransform(Edit.Transform * GetActorTransform(), false, nullptr, ETeleportType::TeleportPhysics);
+			DynamicActors[Index]->SetActorTransform(SDFieldPreview::MakeBodyTransform(Edit, DynamicBakedScale[Index], GetActorTransform()),
+				false, nullptr, ETeleportType::TeleportPhysics);
 		}
 		DynamicDefinitions[Index] = Edit;
 		bHasBodies = true;
@@ -462,8 +590,18 @@ void ASDFieldDebugActor::Tick(float DeltaSeconds)
 		{
 			continue;
 		}
+		const double ReadinessRadius = FMath::Min(1000.0, CollisionRadius * 0.25);
+		if (!DynamicAwaitingCollision[Index] && bGenerateCollision && bWaitForCollisionBeforeSimulating
+			&& !Collision->IsWithinCoverage(Body->GetComponentLocation(), ReadinessRadius))
+		{
+			DynamicLinearVelocity[Index] = Body->GetPhysicsLinearVelocity();
+			DynamicAngularVelocity[Index] = Body->GetPhysicsAngularVelocityInRadians();
+			Body->SetSimulatePhysics(false);
+			DynamicAwaitingCollision[Index] = 1;
+		}
 		if (DynamicAwaitingCollision[Index]
-			&& (!bGenerateCollision || Collision->IsReadyAround(Body->GetComponentLocation(), FMath::Min(1000.0, CollisionRadius * 0.25))))
+			&& (!bGenerateCollision || !bWaitForCollisionBeforeSimulating
+				|| Collision->IsReadyAround(Body->GetComponentLocation(), ReadinessRadius)))
 		{
 			UE_LOG(LogSDFieldPreview, Verbose, TEXT("Starting dynamic SDF edit %d after collision streaming."), Index);
 			Body->SetSimulatePhysics(true);
@@ -472,7 +610,11 @@ void ASDFieldDebugActor::Tick(float DeltaSeconds)
 			Body->SetPhysicsAngularVelocityInRadians(DynamicAngularVelocity[Index]);
 			DynamicAwaitingCollision[Index] = 0;
 		}
-		const FTransform Local = Body->GetComponentTransform().GetRelativeTransform(GetActorTransform());
+		FTransform Local = Body->GetComponentTransform().GetRelativeTransform(GetActorTransform());
+		const FVector PreviousScale = DynamicDefinitions[Index].Transform.GetScale3D();
+		const FVector Sign(PreviousScale.X < 0.0 ? -1.0 : 1.0, PreviousScale.Y < 0.0 ? -1.0 : 1.0,
+			PreviousScale.Z < 0.0 ? -1.0 : 1.0);
+		Local.SetScale3D(Local.GetScale3D() * DynamicBakedScale[Index] * Sign);
 		if (!Edits[Index].Transform.Equals(Local, 1.e-5))
 		{
 			Edits[Index].Transform = Local;
@@ -486,6 +628,18 @@ void ASDFieldDebugActor::Tick(float DeltaSeconds)
 		if (bShowDebugPoints)
 		{
 			Preview->BuildPreview(Edits, PreviewExtent, Resolution);
+		}
+		if (bShowBVH || bShowBVHRay)
+		{
+			FSDFieldScene Scene;
+			if (Scene.SetEdits(Edits))
+			{
+				Preview->UpdateSpatialDebug(Scene, bShowBVH, bShowBVHRay, DebugRayOrigin, DebugRayDirection, DebugRayLength);
+			}
+			else
+			{
+				UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to update dynamic SDF spatial debug data."));
+			}
 		}
 	}
 }
@@ -509,6 +663,7 @@ void ASDFieldDebugActor::RebuildPreview()
 			DestroyDynamicBody(Index);
 		}
 		SetActorTickEnabled(false);
+		Preview->UpdateSpatialDebug(FSDFieldScene(), false, false, FVector::ZeroVector, FVector::ForwardVector, 0.0);
 		Preview->BuildPreview({}, PreviewExtent, Resolution);
 		return;
 	}
@@ -516,6 +671,7 @@ void ASDFieldDebugActor::RebuildPreview()
 	{
 		SynchronizeDynamicBodies();
 	}
+	Preview->UpdateSpatialDebug(Scene, bShowBVH, bShowBVHRay, DebugRayOrigin, DebugRayDirection, DebugRayLength);
 	if (bGenerateCollision)
 	{
 		TArray<FSDFieldEdit> StaticEdits;
@@ -570,7 +726,8 @@ void ASDFieldDebugActor::RebuildPreview()
 	Settings.Color = SurfaceColor;
 	FSDFieldClipmap Validation;
 	const FVector Scale = GetActorScale3D().GetAbs();
-	if (!Validation.Initialize(Settings.Clipmap) || MaxResidentBricks < 1 || MaxResidentBricks > 4096
+	if (!Validation.Initialize(Settings.Clipmap) || CellSize < 0.01 || CellSize > 1.0e12
+		|| MaxResidentBricks < 1 || MaxResidentBricks > 4096
 		|| MaxBrickUpdatesPerFrame < 1 || MaxBrickUpdatesPerFrame > 4096 || MaxRaySteps < 8 || MaxRaySteps > 2048
 		|| !FMath::IsFinite(Scale.X) || !FMath::IsFinite(Scale.Y) || !FMath::IsFinite(Scale.Z)
 		|| Scale.GetMin() <= UE_SMALL_NUMBER || !FMath::IsFinite(SurfaceColor.R) || !FMath::IsFinite(SurfaceColor.G)

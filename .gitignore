@@ -1,0 +1,8 @@
+.vsconfig
+*.sln
+.vs/
+Intermediate/
+Saved/
+DerivedDataCache/
+Binaries/
+Build/

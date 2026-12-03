@@ -1,7 +1,10 @@
 #include "SDFieldDebugActor.h"
 #include "SDFieldCollisionComponent.h"
+#include "SDFieldCollisionMesh.h"
+#include "SDFieldDigHistory.h"
 #include "SDFieldGpuScene.h"
 
+#include "Async/Async.h"
 #include "Engine/World.h"
 #include "Components/BoxComponent.h"
 #include "Components/CapsuleComponent.h"
@@ -12,6 +15,7 @@
 #include "PrimitiveDrawingUtils.h"
 #include "PrimitiveSceneProxy.h"
 #include "PrimitiveViewRelevance.h"
+#include "PhysicsEngine/BodySetup.h"
 #include "SceneView.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogSDFieldPreview, Log, All);
@@ -56,6 +60,65 @@ namespace SDFieldPreview
 		return Points;
 	}
 
+	TArray<FVector> MakeObstacleConvex(const FSDFieldEdit& Edit)
+	{
+		if (Edit.Shape != ESDFieldShape::Box)
+		{
+			return MakeScaledConvex(Edit);
+		}
+		const FVector Extent = Edit.Dimensions * Edit.Transform.GetScale3D().GetAbs();
+		TArray<FVector> Points;
+		Points.Reserve(8);
+		for (int32 Corner = 0; Corner < 8; ++Corner)
+		{
+			Points.Add(FVector((Corner & 1) ? Extent.X : -Extent.X,
+				(Corner & 2) ? Extent.Y : -Extent.Y, (Corner & 4) ? Extent.Z : -Extent.Z));
+		}
+		return Points;
+	}
+
+	bool SameDynamicCollisionInputs(const TArray<FSDFieldEdit>& A, const TArray<FSDFieldEdit>& B, double Tolerance)
+	{
+		if (A.Num() != B.Num() || A.IsEmpty())
+		{
+			return false;
+		}
+		if (A.Num() == 1)
+		{
+			return true;
+		}
+		const FSDFieldEdit& ObstacleA = A[0];
+		const FSDFieldEdit& ObstacleB = B[0];
+		if (ObstacleA.Shape != ObstacleB.Shape || !ObstacleA.Dimensions.Equals(ObstacleB.Dimensions, 0.0)
+			|| !ObstacleA.Transform.GetScale3D().Equals(ObstacleB.Transform.GetScale3D(), 0.0))
+		{
+			return false;
+		}
+		for (int32 Index = 1; Index < A.Num(); ++Index)
+		{
+			const FSDFieldEdit& DigA = A[Index];
+			const FSDFieldEdit& DigB = B[Index];
+			if (DigA.Shape != DigB.Shape || !DigA.Dimensions.Equals(DigB.Dimensions, 0.0)
+				|| !DigA.Transform.GetScale3D().Equals(DigB.Transform.GetScale3D(), 0.0))
+			{
+				return false;
+			}
+			const FQuat ObstacleRotationA = ObstacleA.Transform.GetRotation();
+			const FQuat ObstacleRotationB = ObstacleB.Transform.GetRotation();
+			const FVector PositionA = ObstacleRotationA.UnrotateVector(DigA.Transform.GetLocation() - ObstacleA.Transform.GetLocation());
+			const FVector PositionB = ObstacleRotationB.UnrotateVector(DigB.Transform.GetLocation() - ObstacleB.Transform.GetLocation());
+			const FQuat RotationA = ObstacleRotationA.Inverse() * DigA.Transform.GetRotation();
+			const FQuat RotationB = ObstacleRotationB.Inverse() * DigB.Transform.GetRotation();
+			const double Radius = (DigA.Dimensions * DigA.Transform.GetScale3D().GetAbs()).Size();
+			if (FVector::Distance(PositionA, PositionB) > Tolerance
+				|| RotationA.AngularDistance(RotationB) * Radius > Tolerance)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
 	FTransform MakeBodyTransform(const FSDFieldEdit& Edit, const FVector& BakedScale, const FTransform& ActorTransform)
 	{
 		FTransform Local = Edit.Transform;
@@ -63,6 +126,21 @@ namespace SDFieldPreview
 		return Local * ActorTransform;
 	}
 }
+
+struct ASDFieldDebugActor::FDynamicCollisionState
+{
+	TWeakObjectPtr<UProceduralMeshComponent> Body;
+	TArray<FSDFieldEdit> Inputs;
+	uint64 Generation = 0;
+	double CellSize = 0.0;
+	bool bInFlight = false;
+	bool bReady = false;
+	bool bEmpty = false;
+	bool bPendingEmpty = false;
+	bool bPendingCarved = false;
+	bool bWarnedResolution = false;
+	bool bRefresh = false;
+};
 
 namespace
 {
@@ -190,6 +268,19 @@ void USDFieldDebugComponent::SetGpuScene(const FSDFieldScene& Scene, const FSDFi
 	}
 }
 
+void USDFieldDebugComponent::UpdateGpuScene(const FSDFieldScene& Scene)
+{
+	if (!GpuSettings)
+	{
+		return;
+	}
+	GpuSceneData = Scene;
+	if (GpuScene)
+	{
+		GpuScene->Update(GpuSceneData, GetComponentTransform(), *GpuSettings);
+	}
+}
+
 void USDFieldDebugComponent::UpdateGpuEdits(const TArray<FSDFieldEdit>& Edits, const TArray<int32>& ChangedIndices)
 {
 	if (!GpuSettings)
@@ -304,7 +395,8 @@ bool USDFieldDebugComponent::BuildPreview(const TArray<FSDFieldEdit>& Edits, con
 				const FVector Position = -Extent + FVector(X * Step.X, Y * Step.Y, Z * Step.Z);
 				if (!Scene.Evaluate(Position, Values[IndexOf(X, Y, Z)]))
 				{
-					if (Edits.ContainsByPredicate([](const FSDFieldEdit& Edit) { return Edit.Operation == ESDFieldOperation::Union; }))
+					if (Edits.ContainsByPredicate([](const FSDFieldEdit& Edit)
+						{ return Edit.Operation == ESDFieldOperation::Union || Edit.Operation == ESDFieldOperation::Obstacle; }))
 					{
 						UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to evaluate SDF preview at %s."), *Position.ToString());
 						UpdateBounds();
@@ -387,6 +479,7 @@ ASDFieldDebugActor::ASDFieldDebugActor()
 	PrimaryActorTick.bCanEverTick = true;
 	PrimaryActorTick.bStartWithTickEnabled = false;
 	PrimaryActorTick.TickGroup = TG_PostPhysics;
+	DigHistory = MakeShared<FSDFieldDigHistory>();
 	Preview = CreateDefaultSubobject<USDFieldDebugComponent>(TEXT("Preview"));
 	RootComponent = Preview;
 	Collision = CreateDefaultSubobject<USDFieldCollisionComponent>(TEXT("SDFCollision"));
@@ -400,7 +493,7 @@ ASDFieldDebugActor::ASDFieldDebugActor()
 void ASDFieldDebugActor::BeginPlay()
 {
 	Super::BeginPlay();
-	SynchronizeDynamicBodies();
+	RebuildPreview();
 }
 
 void ASDFieldDebugActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -415,10 +508,81 @@ void ASDFieldDebugActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	DynamicLinearVelocity.Reset();
 	DynamicAngularVelocity.Reset();
 	DynamicBakedScale.Reset();
+	DynamicCarvableCollision.Reset();
+	DynamicCollisionStates.Reset();
+	DynamicPendingBodySetups.Reset();
+	for (int32 Index = 0; Index < MappedSceneEditCount; ++Index)
+	{
+		Collision->SetDynamicBody(Index, nullptr);
+	}
+	DigHistory->Reset();
+	MappedSceneEditCount = 0;
+	LastSceneBaseEditCount = INDEX_NONE;
 	Super::EndPlay(EndPlayReason);
 }
 
+bool ASDFieldDebugActor::BuildScene(FSDFieldScene& OutScene) const
+{
+	TArray<FSDFieldEdit> Combined = Edits;
+	if (DigHistory)
+	{
+		DigHistory->AppendEdits(Combined);
+	}
+	FSDFieldScene Scene;
+	if (!Scene.SetEdits(Combined))
+	{
+		return false;
+	}
+	OutScene = MoveTemp(Scene);
+	return true;
+}
+
+bool ASDFieldDebugActor::RecordDigHistory()
+{
+	if (!HasActorBegunPlay() || !GetWorld() || !GetWorld()->IsGameWorld())
+	{
+		return false;
+	}
+	bool bChanged = false;
+	FString Error;
+	if (!DigHistory->Update(Edits, [this](int32 Index) { return GetDynamicBody(Index); },
+		DigStampSpacing, MaxPersistentDigStamps, bChanged, Error))
+	{
+		if (LastDigHistoryError != Error)
+		{
+			UE_LOG(LogSDFieldPreview, Error, TEXT("%s"), *Error);
+			LastDigHistoryError = Error;
+		}
+		return false;
+	}
+	LastDigHistoryError.Reset();
+	return bChanged;
+}
+
+void ASDFieldDebugActor::SyncDigBodies()
+{
+	for (int32 Index = 0; Index < FMath::Max(Edits.Num(), MappedSceneEditCount); ++Index)
+	{
+		UPrimitiveComponent* Body = nullptr;
+		if (Edits.IsValidIndex(Index))
+		{
+			if (Edits[Index].Operation == ESDFieldOperation::Dig && Edits[Index].bSimulatePhysics)
+			{
+				Body = GetDynamicBody(Index);
+			}
+		}
+		Collision->SetDynamicBody(Index, Body);
+	}
+	MappedSceneEditCount = Edits.Num();
+	LastSceneBaseEditCount = Edits.Num();
+}
+
 UPrimitiveComponent* ASDFieldDebugActor::GetDynamicBody(int32 EditIndex) const
+{
+	return Edits.IsValidIndex(EditIndex) && Edits[EditIndex].bSimulatePhysics ? GetEditBody(EditIndex) : nullptr;
+}
+
+UPrimitiveComponent* ASDFieldDebugActor::GetEditBody(int32 EditIndex) const
 {
 	AActor* BodyActor = DynamicActors.IsValidIndex(EditIndex) ? DynamicActors[EditIndex].Get() : nullptr;
 	return IsValid(BodyActor) ? Cast<UPrimitiveComponent>(BodyActor->GetRootComponent()) : nullptr;
@@ -426,6 +590,29 @@ UPrimitiveComponent* ASDFieldDebugActor::GetDynamicBody(int32 EditIndex) const
 
 void ASDFieldDebugActor::DestroyDynamicBody(int32 Index)
 {
+	if (DynamicPendingBodySetups.IsValidIndex(Index) && DynamicPendingBodySetups[Index])
+	{
+		DynamicPendingBodySetups[Index]->AbortPhysicsMeshAsyncCreation();
+		DynamicPendingBodySetups[Index] = nullptr;
+	}
+	if (DynamicCollisionStates.IsValidIndex(Index))
+	{
+		DynamicCollisionStates[Index].Reset();
+	}
+	if (DynamicCarvableCollision.IsValidIndex(Index))
+	{
+		DynamicCarvableCollision[Index] = 0;
+	}
+	UPrimitiveComponent* OldBody = GetEditBody(Index);
+	if (OldBody && DigHistory)
+	{
+		DigHistory->ReleaseBody(OldBody);
+	}
+	if (Collision)
+	{
+		Collision->SetDynamicBody(Index, nullptr);
+		Collision->SetObstacleBody(Index, nullptr);
+	}
 	if (DynamicActors.IsValidIndex(Index) && IsValid(DynamicActors[Index]))
 	{
 		DynamicActors[Index]->Destroy();
@@ -449,14 +636,26 @@ void ASDFieldDebugActor::SynchronizeDynamicBodies()
 	DynamicLinearVelocity.SetNum(Edits.Num());
 	DynamicAngularVelocity.SetNum(Edits.Num());
 	DynamicBakedScale.SetNum(Edits.Num());
+	DynamicCarvableCollision.SetNumZeroed(Edits.Num());
+	DynamicCollisionStates.SetNum(Edits.Num());
+	DynamicPendingBodySetups.SetNum(Edits.Num());
 	const FVector ActorScale = GetActorScale3D();
 	const bool bActorScaleValid = SDFieldPreview::IsPositiveUniformScale(ActorScale);
+	const bool bHasDig = DigHistory->Num() > 0 || Edits.ContainsByPredicate([](const FSDFieldEdit& Edit)
+		{ return Edit.Operation == ESDFieldOperation::Dig; });
 	bool bHasBodies = false;
 	for (int32 Index = 0; Index < Edits.Num(); ++Index)
 	{
 		const FSDFieldEdit& Edit = Edits[Index];
-		if (!Edit.bSimulatePhysics)
+		const bool bObstacle = Edit.Operation == ESDFieldOperation::Obstacle && Edit.bSimulatePhysics;
+		const bool bDynamicDig = Edit.Operation == ESDFieldOperation::Dig && Edit.bSimulatePhysics;
+		const bool bCarvable = bObstacle && bHasDig;
+		if (!bObstacle && !bDynamicDig)
 		{
+			if (Edit.bSimulatePhysics)
+			{
+				UE_LOG(LogSDFieldPreview, Warning, TEXT("SDF edit %d uses a fused CSG mode; only Obstacle and Dig create dynamic bodies."), Index);
+			}
 			DestroyDynamicBody(Index);
 			DynamicDefinitions[Index] = Edit;
 			continue;
@@ -466,22 +665,24 @@ void ASDFieldDebugActor::SynchronizeDynamicBodies()
 		const bool bScaleValid = AbsScale.X > UE_SMALL_NUMBER && AbsScale.Y > UE_SMALL_NUMBER && AbsScale.Z > UE_SMALL_NUMBER;
 		const double MaxExtent = (Edit.Dimensions.GetAbs() * AbsScale * ActorScale.GetAbs()).GetMax();
 		if (!bActorScaleValid || !bScaleValid || !FMath::IsFinite(MaxExtent) || MaxExtent > 1.0e8
-			|| !FMath::IsFinite(Edit.MassInKg) || Edit.MassInKg <= 0.0f)
+			|| (Edit.bSimulatePhysics && (!FMath::IsFinite(Edit.MassInKg) || Edit.MassInKg <= 0.0f)))
 		{
 			UE_LOG(LogSDFieldPreview, Error, TEXT("Dynamic SDF edit %d requires positive mass, world extents <= 1e8, nonzero edit scale and positive uniform actor scale."), Index);
 			DestroyDynamicBody(Index);
 			DynamicDefinitions[Index] = Edit;
 			continue;
 		}
-		UPrimitiveComponent* PreviousBody = GetDynamicBody(Index);
+		UPrimitiveComponent* PreviousBody = GetEditBody(Index);
 		const FSDFieldEdit& Previous = DynamicDefinitions[Index];
-		const bool bRecreate = !PreviousBody || !Previous.bSimulatePhysics || Previous.Shape != Edit.Shape
+		const bool bRecreate = !PreviousBody || Previous.Operation != Edit.Operation
+			|| Previous.bSimulatePhysics != Edit.bSimulatePhysics || Previous.Shape != Edit.Shape
 			|| !Previous.Dimensions.Equals(Edit.Dimensions, 0.0) || Previous.MassInKg != Edit.MassInKg
-			|| !Previous.Transform.GetScale3D().Equals(Scale, 0.0);
+			|| !Previous.Transform.GetScale3D().Equals(Scale, 0.0)
+			|| (DynamicCarvableCollision[Index] != 0) != bCarvable;
 		if (bRecreate)
 		{
-			FVector LinearVelocity = FVector::ZeroVector;
-			FVector AngularVelocity = FVector::ZeroVector;
+			FVector LinearVelocity = DynamicAwaitingCollision[Index] ? DynamicLinearVelocity[Index] : FVector::ZeroVector;
+			FVector AngularVelocity = DynamicAwaitingCollision[Index] ? DynamicAngularVelocity[Index] : FVector::ZeroVector;
 			if (PreviousBody && PreviousBody->IsSimulatingPhysics())
 			{
 				LinearVelocity = PreviousBody->GetPhysicsLinearVelocity();
@@ -501,12 +702,26 @@ void ASDFieldDebugActor::SynchronizeDynamicBodies()
 			const bool bUseConvex = Edit.Shape != ESDFieldShape::Box
 				&& (!FMath::IsNearlyEqual(AbsScale.X, AbsScale.Y, 1.e-5) || !FMath::IsNearlyEqual(AbsScale.X, AbsScale.Z, 1.e-5));
 			UPrimitiveComponent* Body = nullptr;
-			if (bUseConvex)
+			if (bCarvable)
+			{
+				UProceduralMeshComponent* Convex = NewObject<UProceduralMeshComponent>(BodyActor, NAME_None, RF_Transient);
+				Convex->bUseComplexAsSimpleCollision = false;
+				Convex->bUseAsyncCooking = false;
+				const TArray<FVector> Vertices = SDFieldPreview::MakeObstacleConvex(Edit);
+				// A section without triangles supplies bounds without rendering a mesh.
+				Convex->CreateMeshSection(0, Vertices, {}, {}, {}, {}, {}, false);
+				Convex->SetMeshSectionVisible(0, false);
+				Convex->AddCollisionConvexMesh(Vertices);
+				Convex->GetBodySetup()->CollisionTraceFlag = CTF_UseSimpleAsComplex;
+				Body = Convex;
+			}
+			else if (bUseConvex)
 			{
 				UProceduralMeshComponent* Convex = NewObject<UProceduralMeshComponent>(BodyActor, NAME_None, RF_Transient);
 				Convex->bUseComplexAsSimpleCollision = false;
 				Convex->bUseAsyncCooking = false;
 				Convex->AddCollisionConvexMesh(SDFieldPreview::MakeScaledConvex(Edit));
+				Convex->GetBodySetup()->CollisionTraceFlag = CTF_UseSimpleAsComplex;
 				Body = Convex;
 			}
 			else if (Edit.Shape == ESDFieldShape::Sphere)
@@ -530,28 +745,268 @@ void ASDFieldDebugActor::SynchronizeDynamicBodies()
 			BodyActor->AddInstanceComponent(Body);
 			BodyActor->SetRootComponent(Body);
 			Body->SetMobility(EComponentMobility::Movable);
-			Body->SetCollisionProfileName(TEXT("PhysicsActor"));
+			Body->SetCollisionProfileName(Edit.bSimulatePhysics ? TEXT("PhysicsActor") : TEXT("BlockAll"));
 			Body->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-			Body->SetGenerateOverlapEvents(false);
+			Body->SetCollisionResponseToChannels(Edit.CollisionResponses);
+			Body->SetGenerateOverlapEvents(true);
 			Body->SetHiddenInGame(true);
 			Body->RegisterComponent();
-			DynamicBakedScale[Index] = bUseConvex ? AbsScale : FVector::OneVector;
+			DynamicBakedScale[Index] = bUseConvex || bCarvable ? AbsScale : FVector::OneVector;
 			BodyActor->SetActorTransform(SDFieldPreview::MakeBodyTransform(Edit, DynamicBakedScale[Index], GetActorTransform()),
 				false, nullptr, ETeleportType::TeleportPhysics);
+			if (!Edit.bSimulatePhysics)
+			{
+				BodyActor->AttachToActor(this, FAttachmentTransformRules::KeepWorldTransform);
+			}
 			DynamicActors[Index] = BodyActor;
-			DynamicAwaitingCollision[Index] = 1;
+			DynamicAwaitingCollision[Index] = Edit.bSimulatePhysics ? 1 : 0;
 			DynamicLinearVelocity[Index] = LinearVelocity;
 			DynamicAngularVelocity[Index] = AngularVelocity;
+			DynamicCarvableCollision[Index] = bCarvable ? 1 : 0;
+			if (bCarvable)
+			{
+				TSharedPtr<FDynamicCollisionState>& DynamicState = DynamicCollisionStates[Index];
+				DynamicState = MakeShared<FDynamicCollisionState>();
+				DynamicState->Body = CastChecked<UProceduralMeshComponent>(Body);
+				DynamicState->Generation = ++NextDynamicCollisionGeneration;
+				DynamicState->Inputs.Add(Edit);
+				DynamicState->CellSize = CollisionCellSize;
+			}
 		}
 		else if (!Previous.Transform.Equals(Edit.Transform, 1.e-5))
 		{
 			DynamicActors[Index]->SetActorTransform(SDFieldPreview::MakeBodyTransform(Edit, DynamicBakedScale[Index], GetActorTransform()),
 				false, nullptr, ETeleportType::TeleportPhysics);
 		}
+		if (!bRecreate && !(Previous.CollisionResponses == Edit.CollisionResponses))
+		{
+			PreviousBody->SetCollisionResponseToChannels(Edit.CollisionResponses);
+		}
 		DynamicDefinitions[Index] = Edit;
-		bHasBodies = true;
+		Collision->SetDynamicBody(Index, bDynamicDig ? GetDynamicBody(Index) : nullptr);
+		Collision->SetObstacleBody(Index, bObstacle ? GetDynamicBody(Index) : nullptr);
+		bHasBodies |= Edit.bSimulatePhysics;
 	}
 	SetActorTickEnabled(bHasBodies);
+}
+
+void ASDFieldDebugActor::UpdateDynamicObstacleCollisions(const FSDFieldScene& Scene)
+{
+	bDynamicCollisionNeedsRefresh = false;
+	if (MaxConcurrentCollisionBuilds < 1 || MaxConcurrentCollisionBuilds > 32
+		|| MaxCollisionBuildsPerFrame < 1 || MaxCollisionBuildsPerFrame > 32)
+	{
+		if (!bReportedDynamicCollisionBudget)
+		{
+			UE_LOG(LogSDFieldPreview, Error, TEXT("Dynamic obstacle collision build budgets must be between 1 and 32."));
+			bReportedDynamicCollisionBudget = true;
+		}
+		return;
+	}
+	bReportedDynamicCollisionBudget = false;
+	int32 InFlight = 0;
+	for (const TSharedPtr<FDynamicCollisionState>& DynamicState : DynamicCollisionStates)
+	{
+		InFlight += DynamicState && DynamicState->bInFlight ? 1 : 0;
+	}
+	int32 Started = 0;
+	for (int32 Index = 0; Index < DynamicCollisionStates.Num(); ++Index)
+	{
+		const TSharedPtr<FDynamicCollisionState>& DynamicState = DynamicCollisionStates[Index];
+		if (!DynamicState || !DynamicState->Body.IsValid() || !Scene.GetEdits().IsValidIndex(Index))
+		{
+			continue;
+		}
+		const FSDFieldEdit& Obstacle = Scene.GetEdits()[Index];
+		FBox Bounds;
+		TArray<int32> Candidates;
+		if (!FSDFieldScene::TryGetEditBounds(Obstacle, Bounds) || !Scene.FindOverlappingEdits(Bounds, Candidates))
+		{
+			UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to find Dig edits affecting dynamic obstacle %d."), Index);
+			continue;
+		}
+		TArray<FSDFieldEdit> Inputs;
+		Inputs.Add(Obstacle);
+		for (int32 Candidate : Candidates)
+		{
+			if (Scene.GetEdits()[Candidate].Operation == ESDFieldOperation::Dig)
+			{
+				Inputs.Add(Scene.GetEdits()[Candidate]);
+			}
+		}
+		const double Tolerance = FMath::Max(0.001, CollisionCellSize * 0.1);
+		if (DynamicState->CellSize == CollisionCellSize
+			&& SDFieldPreview::SameDynamicCollisionInputs(DynamicState->Inputs, Inputs, Tolerance))
+		{
+			continue;
+		}
+		if (DynamicState->bInFlight)
+		{
+			DynamicState->bRefresh = true;
+			continue;
+		}
+		if (InFlight >= MaxConcurrentCollisionBuilds || Started >= MaxCollisionBuildsPerFrame)
+		{
+			bDynamicCollisionNeedsRefresh = true;
+			continue;
+		}
+		FSDFieldScene Snapshot;
+		if (!Snapshot.SetEdits(Inputs))
+		{
+			UE_LOG(LogSDFieldPreview, Error, TEXT("Invalid Dig input for dynamic obstacle %d."), Index);
+			continue;
+		}
+		DynamicState->Inputs = MoveTemp(Inputs);
+		DynamicState->CellSize = CollisionCellSize;
+		DynamicState->bInFlight = true;
+		++InFlight;
+		++Started;
+		DynamicState->bPendingCarved = Snapshot.GetEdits().Num() > 1;
+		const uint64 Generation = DynamicState->Generation;
+		if (!DynamicState->bPendingCarved)
+		{
+			FSDFieldDynamicCollision Result;
+			Result.Convexes.Add(SDFieldPreview::MakeObstacleConvex(Obstacle));
+			CompleteDynamicObstacleBuild(Index, Generation, true, MoveTemp(Result), FString());
+			continue;
+		}
+		const double BuildCellSize = CollisionCellSize;
+		const TWeakObjectPtr<ASDFieldDebugActor> WeakThis(this);
+		Async(EAsyncExecution::ThreadPool, [WeakThis, Index, Generation, BuildCellSize, Snapshot = MoveTemp(Snapshot)]() mutable
+		{
+			FSDFieldDynamicCollision Result;
+			FString Error;
+			const bool bSuccess = SDFieldCollisionMesh::BuildDynamicObstacle(Snapshot, 0, BuildCellSize, Result, Error);
+			AsyncTask(ENamedThreads::GameThread, [WeakThis, Index, Generation, bSuccess,
+				Result = MoveTemp(Result), Error = MoveTemp(Error)]() mutable
+			{
+				if (ASDFieldDebugActor* Actor = WeakThis.Get())
+				{
+					Actor->CompleteDynamicObstacleBuild(Index, Generation, bSuccess, MoveTemp(Result), MoveTemp(Error));
+				}
+			});
+		});
+	}
+}
+
+void ASDFieldDebugActor::CompleteDynamicObstacleBuild(int32 Index, uint64 Generation, bool bSuccess,
+	FSDFieldDynamicCollision&& Result, FString&& Error)
+{
+	if (!DynamicCollisionStates.IsValidIndex(Index) || !DynamicCollisionStates[Index]
+		|| DynamicCollisionStates[Index]->Generation != Generation)
+	{
+		return;
+	}
+	FDynamicCollisionState& DynamicState = *DynamicCollisionStates[Index];
+	UProceduralMeshComponent* Body = DynamicState.Body.Get();
+	if (!Body)
+	{
+		DynamicState.bInFlight = false;
+		return;
+	}
+	if (!bSuccess)
+	{
+		DynamicState.bInFlight = false;
+		bDynamicCollisionNeedsRefresh |= DynamicState.bRefresh;
+		DynamicState.bRefresh = false;
+		UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to build dynamic obstacle %d collision: %s"), Index, *Error);
+		return;
+	}
+	if (Result.bResolutionClamped && !DynamicState.bWarnedResolution)
+	{
+		UE_LOG(LogSDFieldPreview, Warning, TEXT("Dynamic obstacle %d collision is limited to 32 cells per axis."), Index);
+		DynamicState.bWarnedResolution = true;
+	}
+	DynamicState.bPendingEmpty = Result.Convexes.IsEmpty();
+	if (DynamicState.bPendingEmpty)
+	{
+		DynamicState.bReady = true;
+		return;
+	}
+	UBodySetup* Setup = NewObject<UBodySetup>(Body, NAME_None, RF_Transient);
+	if (!Setup)
+	{
+		DynamicState.bInFlight = false;
+		UE_LOG(LogSDFieldPreview, Error, TEXT("Could not allocate dynamic obstacle %d collision setup."), Index);
+		return;
+	}
+	Setup->bGenerateMirroredCollision = false;
+	Setup->bDoubleSidedGeometry = true;
+	Setup->CollisionTraceFlag = CTF_UseSimpleAsComplex;
+	Setup->AggGeom.ConvexElems.Reserve(Result.Convexes.Num());
+	for (TArray<FVector>& Vertices : Result.Convexes)
+	{
+		FKConvexElem& Convex = Setup->AggGeom.ConvexElems.AddDefaulted_GetRef();
+		Convex.VertexData = MoveTemp(Vertices);
+		Convex.ElemBox = FBox(Convex.VertexData);
+	}
+	DynamicPendingBodySetups[Index] = Setup;
+	const TWeakObjectPtr<UBodySetup> WeakSetup(Setup);
+	Setup->CreatePhysicsMeshesAsync(FOnAsyncPhysicsCookFinished::CreateWeakLambda(this,
+		[this, Index, Generation, WeakSetup](bool bCooked)
+		{
+			if (!DynamicCollisionStates.IsValidIndex(Index) || !DynamicCollisionStates[Index]
+				|| DynamicCollisionStates[Index]->Generation != Generation
+				|| !DynamicPendingBodySetups.IsValidIndex(Index) || DynamicPendingBodySetups[Index] != WeakSetup.Get())
+			{
+				return;
+			}
+			FDynamicCollisionState& State = *DynamicCollisionStates[Index];
+			if (!bCooked)
+			{
+				DynamicPendingBodySetups[Index] = nullptr;
+				State.bInFlight = false;
+				bDynamicCollisionNeedsRefresh |= State.bRefresh;
+				State.bRefresh = false;
+				UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to cook dynamic obstacle %d collision."), Index);
+				return;
+			}
+			State.bReady = true;
+		}));
+}
+
+void ASDFieldDebugActor::CommitDynamicObstacleCollisions()
+{
+	for (int32 Index = 0; Index < DynamicCollisionStates.Num(); ++Index)
+	{
+		const TSharedPtr<FDynamicCollisionState>& DynamicState = DynamicCollisionStates[Index];
+		if (!DynamicState || !DynamicState->bReady)
+		{
+			continue;
+		}
+		UProceduralMeshComponent* Body = DynamicState->Body.Get();
+		UBodySetup* Setup = DynamicPendingBodySetups.IsValidIndex(Index) ? DynamicPendingBodySetups[Index].Get() : nullptr;
+		if (!Body || (!DynamicState->bPendingEmpty && !Setup))
+		{
+			DynamicState->bReady = false;
+			DynamicState->bInFlight = false;
+			UE_LOG(LogSDFieldPreview, Error, TEXT("Dynamic obstacle %d collision disappeared before activation."), Index);
+			continue;
+		}
+		if (Body->IsSimulatingPhysics())
+		{
+			DynamicLinearVelocity[Index] = Body->GetPhysicsLinearVelocity();
+			DynamicAngularVelocity[Index] = Body->GetPhysicsAngularVelocityInRadians();
+		}
+		// Recreating the Chaos actor invalidates its pair filters; reinstall them before simulation resumes.
+		Collision->SetObstacleBody(Index, nullptr);
+		Body->SetSimulatePhysics(false);
+		Body->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		DynamicState->bEmpty = DynamicState->bPendingEmpty;
+		if (!DynamicState->bEmpty)
+		{
+			Body->ProcMeshBodySetup = Setup;
+			Body->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+			Body->RecreatePhysicsState();
+			Collision->SetObstacleBody(Index, Body);
+		}
+		DynamicPendingBodySetups[Index] = nullptr;
+		DynamicAwaitingCollision[Index] = 1;
+		DynamicState->bReady = false;
+		DynamicState->bInFlight = false;
+		bDynamicCollisionNeedsRefresh |= DynamicState->bRefresh;
+		DynamicState->bRefresh = false;
+	}
 }
 
 void ASDFieldDebugActor::Tick(float DeltaSeconds)
@@ -582,6 +1037,9 @@ void ASDFieldDebugActor::Tick(float DeltaSeconds)
 		bDynamicScaleSuspended = false;
 		RebuildPreview();
 	}
+	CommitDynamicObstacleCollisions();
+	const bool bHasDynamicDig = Edits.ContainsByPredicate([](const FSDFieldEdit& Edit)
+		{ return Edit.Operation == ESDFieldOperation::Dig && Edit.bSimulatePhysics; });
 	TArray<int32> Changed;
 	for (int32 Index = 0; Index < DynamicActors.Num(); ++Index)
 	{
@@ -599,7 +1057,12 @@ void ASDFieldDebugActor::Tick(float DeltaSeconds)
 			Body->SetSimulatePhysics(false);
 			DynamicAwaitingCollision[Index] = 1;
 		}
-		if (DynamicAwaitingCollision[Index]
+		const bool bEmptyObstacle = DynamicCollisionStates.IsValidIndex(Index) && DynamicCollisionStates[Index]
+			&& DynamicCollisionStates[Index]->bEmpty;
+		const bool bFiltersReady = Edits[Index].Operation == ESDFieldOperation::Dig
+			? Collision->AreSelfCollisionFiltersReady(Index)
+			: !bHasDynamicDig || Collision->AreObstacleCollisionFiltersReady(Index);
+		if (DynamicAwaitingCollision[Index] && !bEmptyObstacle && bFiltersReady
 			&& (!bGenerateCollision || !bWaitForCollisionBeforeSimulating
 				|| Collision->IsReadyAround(Body->GetComponentLocation(), ReadinessRadius)))
 		{
@@ -622,9 +1085,50 @@ void ASDFieldDebugActor::Tick(float DeltaSeconds)
 			Changed.Add(Index);
 		}
 	}
-	if (!Changed.IsEmpty())
+	const bool bHistoryChanged = RecordDigHistory();
+	if (bHistoryChanged)
 	{
+		SyncDigBodies();
+		FSDFieldScene Scene;
+		if (!BuildScene(Scene))
+		{
+			UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to build the persistent Dig scene."));
+			return;
+		}
+		UpdateDynamicObstacleCollisions(Scene);
+		Preview->UpdateGpuScene(Scene);
+		if (bGenerateCollision && !Collision->UpdateScene(Scene))
+		{
+			UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to update persistent Dig collision."));
+		}
+		if (bShowDebugPoints)
+		{
+			Preview->BuildPreview(Scene.GetEdits(), PreviewExtent, Resolution);
+		}
+		if (bShowBVH || bShowBVHRay)
+		{
+			Preview->UpdateSpatialDebug(Scene, bShowBVH, bShowBVHRay, DebugRayOrigin, DebugRayDirection, DebugRayLength);
+		}
+	}
+	else if (!Changed.IsEmpty())
+	{
+		if (DynamicCollisionStates.ContainsByPredicate([](const TSharedPtr<FDynamicCollisionState>& State) { return State.IsValid(); }))
+		{
+			FSDFieldScene Scene;
+			if (BuildScene(Scene))
+			{
+				UpdateDynamicObstacleCollisions(Scene);
+			}
+			else
+			{
+				UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to build dynamic obstacle collision scene."));
+			}
+		}
 		Preview->UpdateGpuEdits(Edits, Changed);
+		if (bGenerateCollision && !Collision->UpdateEdits(Edits, Changed))
+		{
+			UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to update dynamic SDF collision edits."));
+		}
 		if (bShowDebugPoints)
 		{
 			Preview->BuildPreview(Edits, PreviewExtent, Resolution);
@@ -632,13 +1136,25 @@ void ASDFieldDebugActor::Tick(float DeltaSeconds)
 		if (bShowBVH || bShowBVHRay)
 		{
 			FSDFieldScene Scene;
-			if (Scene.SetEdits(Edits))
+			if (BuildScene(Scene))
 			{
 				Preview->UpdateSpatialDebug(Scene, bShowBVH, bShowBVHRay, DebugRayOrigin, DebugRayDirection, DebugRayLength);
 			}
 			else
 			{
 				UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to update dynamic SDF spatial debug data."));
+			}
+		}
+		else if (bDynamicCollisionNeedsRefresh)
+		{
+			FSDFieldScene Scene;
+			if (BuildScene(Scene))
+			{
+				UpdateDynamicObstacleCollisions(Scene);
+			}
+			else
+			{
+				UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to refresh dynamic obstacle collision scene."));
 			}
 		}
 	}
@@ -669,26 +1185,41 @@ void ASDFieldDebugActor::RebuildPreview()
 	}
 	if (HasActorBegunPlay())
 	{
+		if (bGenerateCollision && LastSceneBaseEditCount != INDEX_NONE && LastSceneBaseEditCount != Edits.Num())
+		{
+			for (int32 Index = 0; Index < DynamicActors.Num(); ++Index)
+			{
+				UPrimitiveComponent* Body = GetEditBody(Index);
+				if (Body && Body->IsSimulatingPhysics() && DynamicAwaitingCollision.IsValidIndex(Index))
+				{
+					DynamicLinearVelocity[Index] = Body->GetPhysicsLinearVelocity();
+					DynamicAngularVelocity[Index] = Body->GetPhysicsAngularVelocityInRadians();
+					Body->SetSimulatePhysics(false);
+					DynamicAwaitingCollision[Index] = 1;
+				}
+			}
+			Collision->Disable();
+		}
 		SynchronizeDynamicBodies();
+		SyncDigBodies();
+		RecordDigHistory();
+	}
+	else
+	{
+		SyncDigBodies();
+	}
+	if (!BuildScene(Scene))
+	{
+		UE_LOG(LogSDFieldPreview, Error, TEXT("Failed to build the SDF scene with persistent Dig stamps."));
+		Preview->DisableGpuScene();
+		Collision->Disable();
+		return;
 	}
 	Preview->UpdateSpatialDebug(Scene, bShowBVH, bShowBVHRay, DebugRayOrigin, DebugRayDirection, DebugRayLength);
-	if (bGenerateCollision)
+	const bool bHasDynamicDig = Edits.ContainsByPredicate([](const FSDFieldEdit& Edit)
+		{ return Edit.Operation == ESDFieldOperation::Dig && Edit.bSimulatePhysics; });
+	if (bGenerateCollision || (HasActorBegunPlay() && bHasDynamicDig))
 	{
-		TArray<FSDFieldEdit> StaticEdits;
-		for (const FSDFieldEdit& Edit : Edits)
-		{
-			if (!Edit.bSimulatePhysics)
-			{
-				StaticEdits.Add(Edit);
-			}
-		}
-		FSDFieldScene StaticScene;
-		if (!StaticScene.SetEdits(StaticEdits))
-		{
-			UE_LOG(LogSDFieldPreview, Error, TEXT("Invalid static SDF scene; collision disabled."));
-			Collision->Disable();
-			return;
-		}
 		FSDFieldCollisionSettings CollisionSettings;
 		CollisionSettings.CellSize = CollisionCellSize;
 		CollisionSettings.CellsPerChunk = CollisionCellsPerChunk;
@@ -696,15 +1227,20 @@ void ASDFieldDebugActor::RebuildPreview()
 		CollisionSettings.MaxChunks = MaxCollisionChunks;
 		CollisionSettings.MaxConcurrentBuilds = MaxConcurrentCollisionBuilds;
 		CollisionSettings.MaxBuildsPerFrame = MaxCollisionBuildsPerFrame;
-		Collision->Configure(StaticScene, CollisionSettings);
+		CollisionSettings.bGenerateChunks = bGenerateCollision;
+		Collision->Configure(Scene, CollisionSettings);
 	}
 	else
 	{
 		Collision->Disable();
 	}
+	if (HasActorBegunPlay())
+	{
+		UpdateDynamicObstacleCollisions(Scene);
+	}
 	if (bShowDebugPoints)
 	{
-		Preview->BuildPreview(Edits, PreviewExtent, Resolution);
+		Preview->BuildPreview(Scene.GetEdits(), PreviewExtent, Resolution);
 	}
 	else
 	{

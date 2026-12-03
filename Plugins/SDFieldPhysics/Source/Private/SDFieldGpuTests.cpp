@@ -267,7 +267,7 @@ namespace SDFieldGpuTests
 				State->Camera->GetCameraComponent()->OrthoWidth = 1000.0f;
 				State->Phase = 8;
 			}
-			else
+			else if (State->Phase == 8)
 			{
 				int32 VisibleOrthographic = 0;
 				for (int32 Y = Size.Y / 2 - 5; Y < Size.Y / 2 + 5; ++Y)
@@ -282,6 +282,77 @@ namespace SDFieldGpuTests
 				{
 					State->Test->AddError(FString::Printf(TEXT("SDF did not render in orthographic projection: %d pixels."), VisibleOrthographic));
 				}
+				State->Camera->GetCameraComponent()->ProjectionMode = ECameraProjectionMode::Perspective;
+				State->Camera->SetActorLocation(State->Field->GetActorLocation() + FVector(-400, 0, 0));
+				State->Field->bGenerateCollision = false;
+				State->Field->Edits.Reset();
+				FSDFieldEdit Ground;
+				Ground.Shape = ESDFieldShape::Box;
+				Ground.Operation = ESDFieldOperation::Union;
+				Ground.Dimensions = FVector(100);
+				State->Field->Edits.Add(Ground);
+				FSDFieldEdit Clip;
+				Clip.Operation = ESDFieldOperation::Intersection;
+				Clip.Dimensions = FVector(50);
+				Clip.Transform.SetLocation(FVector(0, 300, 0));
+				State->Field->Edits.Add(Clip);
+				State->Field->RebuildPreview();
+				State->Phase = 9;
+			}
+			else if (State->Phase <= 13)
+			{
+				int32 ChangedPixels = 0;
+				int32 CyanPixels = 0;
+				for (int32 Y = Size.Y / 2 - 10; Y < Size.Y / 2 + 10; ++Y)
+				{
+					for (int32 X = Size.X / 2 - 10; X < Size.X / 2 + 10; ++X)
+					{
+						const int32 Index = X + Y * Size.X;
+						const FColor Color = State->Capture[Index];
+						const FColor Before = State->BehindBaseline[Index];
+						const int32 Difference = FMath::Abs(int32(Color.R) - int32(Before.R))
+							+ FMath::Abs(int32(Color.G) - int32(Before.G)) + FMath::Abs(int32(Color.B) - int32(Before.B));
+						ChangedPixels += Difference > 15 ? 1 : 0;
+						CyanPixels += Color.G > Color.R + 20 && Color.B > Color.R + 20 ? 1 : 0;
+					}
+				}
+				if ((State->Phase <= 12 && ChangedPixels > 20) || (State->Phase == 13 && CyanPixels < 300))
+				{
+					State->Test->AddError(FString::Printf(TEXT("GPU CSG mode phase %d produced incorrect pixels: changed=%d cyan=%d."),
+						State->Phase, ChangedPixels, CyanPixels));
+				}
+				if (State->Phase == 9)
+				{
+					State->Field->Edits[1].Operation = ESDFieldOperation::Difference;
+					State->Field->Edits[1].Transform.SetLocation(FVector::ZeroVector);
+					State->Field->Edits[1].Dimensions = FVector(200);
+				}
+				else if (State->Phase == 10)
+				{
+					State->Field->Edits[1].Operation = ESDFieldOperation::Dig;
+				}
+				else if (State->Phase == 11)
+				{
+					FSDFieldEdit Obstacle;
+					Obstacle.Dimensions = FVector(40);
+					State->Field->Edits.Add(Obstacle);
+				}
+				else if (State->Phase == 12)
+				{
+					State->Field->Edits.RemoveAt(2);
+					State->Field->Edits[1].Operation = ESDFieldOperation::Intersection;
+					State->Field->Edits[1].Dimensions = FVector(50);
+				}
+				else
+				{
+					State->Cleanup();
+					return true;
+				}
+				State->Field->RebuildPreview();
+				++State->Phase;
+			}
+			else
+			{
 				State->Cleanup();
 				return true;
 			}
@@ -314,6 +385,7 @@ namespace SDFieldGpuTests
 		int32 WarmFrames = 0;
 		int32 Phase = 0;
 		bool bRequestedCapture = false;
+		bool bPersistentDig = false;
 
 		void Cleanup()
 		{
@@ -340,7 +412,11 @@ namespace SDFieldGpuTests
 			const double Now = FPlatformTime::Seconds();
 			if (State->Phase == 0)
 			{
-				if (State->Collision->GetChunkCount() > 0 && State->Collision->GetPendingChunkCount() == 0)
+				const UPrimitiveComponent* Obstacle = State->bPersistentDig ? State->Field->GetDynamicBody(45) : nullptr;
+				const UPrimitiveComponent* Cutter = State->bPersistentDig ? State->Field->GetDynamicBody(50) : nullptr;
+				const bool bBodiesReady = !State->bPersistentDig || (Obstacle && Obstacle->IsSimulatingPhysics()
+					&& Cutter && Cutter->IsSimulatingPhysics());
+				if (bBodiesReady && State->Collision->GetChunkCount() > 0 && State->Collision->GetPendingChunkCount() == 0)
 				{
 					++State->WarmFrames;
 				}
@@ -363,6 +439,10 @@ namespace SDFieldGpuTests
 						int32 VisibleEdits = 0;
 						for (const FSDFieldEdit& Edit : State->Field->Edits)
 						{
+							if (Edit.Operation == ESDFieldOperation::Dig)
+							{
+								continue;
+							}
 							FVector2D Screen;
 							const FVector WorldPosition = State->Field->GetActorTransform().TransformPosition(Edit.Transform.GetLocation());
 							if (!State->Controller.IsValid()
@@ -417,7 +497,9 @@ namespace SDFieldGpuTests
 			}
 			const int32 Frame = State->MovingFrames.Num();
 			FSDFieldEdit& Edit = State->Field->Edits.Last();
-			Edit.Transform.SetLocation(FVector(0, 630 + 20 * FMath::Sin(Frame * 0.03), 280));
+			Edit.Transform.SetLocation(State->bPersistentDig
+				? FVector(0, -630 + Frame * 4.0, 280)
+				: FVector(0, 630 + 20 * FMath::Sin(Frame * 0.03), 280));
 			State->Field->RebuildPreview();
 			if (Frame < 300)
 			{
@@ -435,8 +517,16 @@ namespace SDFieldGpuTests
 			State->MovingFrames.Sort();
 			const double P95 = State->MovingFrames[FMath::FloorToInt((State->MovingFrames.Num() - 1) * 0.95)];
 			const double FPS = MovingMs > 0.0 ? 1000.0 / MovingMs : 0.0;
-			UE_LOG(LogSDFieldBenchmark, Display, TEXT("1080p 50 edits, 1 changed/frame, 50m collision: static %.2f ms; moving %.2f ms (%.2f FPS), p95 %.2f ms; GPU %.2f ms; %s"),
-				StaticMs, MovingMs, FPS, P95, AverageGpuMs, *State->Collision->GetStatusDescription());
+			FSDFieldScene Scene;
+			const bool bSceneBuilt = State->Field->BuildScene(Scene);
+			UE_LOG(LogSDFieldBenchmark, Display, TEXT("1080p 50 edits, %s, 50m collision: static %.2f ms; moving %.2f ms (%.2f FPS), p95 %.2f ms; GPU %.2f ms; scene edits %d; %s"),
+				State->bPersistentDig ? TEXT("dynamic Obstacle and persistent Dig moving/frame") : TEXT("1 changed/frame"),
+				StaticMs, MovingMs, FPS, P95, AverageGpuMs, bSceneBuilt ? Scene.GetEdits().Num() : -1,
+				*State->Collision->GetStatusDescription());
+			if (!bSceneBuilt)
+			{
+				State->Test->AddError(TEXT("Could not build the benchmark's final SDF scene."));
+			}
 			if (FPS < 60.0)
 			{
 				State->Test->AddError(FString::Printf(TEXT("60 FPS target not met: %.2f FPS (%.2f ms average)."), FPS, MovingMs));
@@ -498,17 +588,14 @@ bool FSDFieldGpuViewportTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldBenchmarkTest, "SDFieldPhysics.Performance.Dynamic50",
-	EAutomationTestFlags::ClientContext | EAutomationTestFlags::PerfFilter)
-
-bool FSDFieldBenchmarkTest::RunTest(const FString& Parameters)
+static bool RunSDFieldBenchmark(FAutomationTestBase* Test, bool bPersistentDig)
 {
 	if (GUsingNullRHI || !GEngine || !GEngine->GameViewport || !GEngine->GameViewport->Viewport
 		|| GEngine->GameViewport->Viewport->GetSizeXY() != FIntPoint(1920, 1080))
 	{
 		const FIntPoint Size = GEngine && GEngine->GameViewport && GEngine->GameViewport->Viewport
 			? GEngine->GameViewport->Viewport->GetSizeXY() : FIntPoint::ZeroValue;
-		AddError(FString::Printf(TEXT("SDF benchmark requires a GPU-backed 1920x1080 game viewport; got %dx%d (NullRHI=%d)."),
+		Test->AddError(FString::Printf(TEXT("SDF benchmark requires a GPU-backed 1920x1080 game viewport; got %dx%d (NullRHI=%d)."),
 			Size.X, Size.Y, GUsingNullRHI ? 1 : 0));
 		return false;
 	}
@@ -516,7 +603,7 @@ bool FSDFieldBenchmarkTest::RunTest(const FString& Parameters)
 	APlayerController* Controller = World ? World->GetFirstPlayerController() : nullptr;
 	if (!Controller)
 	{
-		AddError(TEXT("SDF benchmark requires a player controller."));
+		Test->AddError(TEXT("SDF benchmark requires a player controller."));
 		return false;
 	}
 	FActorSpawnParameters SpawnParameters;
@@ -528,7 +615,7 @@ bool FSDFieldBenchmarkTest::RunTest(const FString& Parameters)
 	{
 		if (Field) Field->Destroy();
 		if (Camera) Camera->Destroy();
-		AddError(TEXT("Could not spawn SDF benchmark actors."));
+		Test->AddError(TEXT("Could not spawn SDF benchmark actors."));
 		return false;
 	}
 	Field->Edits.Reset();
@@ -537,31 +624,64 @@ bool FSDFieldBenchmarkTest::RunTest(const FString& Parameters)
 		for (int32 Column = 0; Column < 10; ++Column)
 		{
 			FSDFieldEdit Edit;
+			Edit.Operation = ESDFieldOperation::Union;
+			if (bPersistentDig && Row == 4 && Column == 5)
+			{
+				Edit.Operation = ESDFieldOperation::Obstacle;
+				Edit.bSimulatePhysics = true;
+			}
 			Edit.Dimensions = FVector(60);
 			Edit.Transform.SetLocation(FVector(0, (Column - 4.5) * 140, (Row - 2) * 140));
 			Field->Edits.Add(Edit);
 		}
 	}
+	if (bPersistentDig)
+	{
+		FSDFieldEdit Dig;
+		Dig.Operation = ESDFieldOperation::Dig;
+		Dig.Dimensions = FVector(40);
+		Dig.Transform.SetLocation(FVector(0, -630, 280));
+		Dig.bPersistentDig = true;
+		Dig.bSimulatePhysics = true;
+		Field->Edits.Add(Dig);
+		Field->DigStampSpacing = 15.0;
+		Field->MaxPersistentDigStamps = 256;
+	}
 	Field->CollisionRadius = 5000.0;
 	Field->MaxConcurrentCollisionBuilds = 4;
 	Field->MaxCollisionBuildsPerFrame = 4;
 	Field->RebuildPreview();
+	if (bPersistentDig)
+	{
+		UPrimitiveComponent* Obstacle = Field->GetDynamicBody(45);
+		UPrimitiveComponent* Cutter = Field->GetDynamicBody(50);
+		if (!Obstacle || !Cutter)
+		{
+			Field->Destroy();
+			Camera->Destroy();
+			Test->AddError(TEXT("Could not create the benchmark's dynamic Obstacle and Dig bodies."));
+			return false;
+		}
+		Obstacle->SetEnableGravity(false);
+		Cutter->SetEnableGravity(false);
+	}
 	USDFieldCollisionComponent* Collision = Field->FindComponentByClass<USDFieldCollisionComponent>();
 	if (!Collision)
 	{
 		Field->Destroy();
 		Camera->Destroy();
-		AddError(TEXT("SDF benchmark collision component is missing."));
+		Test->AddError(TEXT("SDF benchmark collision component is missing."));
 		return false;
 	}
 	TSharedRef<SDFieldGpuTests::FBenchmarkState> State = MakeShared<SDFieldGpuTests::FBenchmarkState>();
-	State->Test = this;
+	State->Test = Test;
 	State->Controller = Controller;
 	State->OldViewTarget = Controller->GetViewTarget();
 	State->Field = Field;
 	State->Camera = Camera;
 	State->Collision = Collision;
 	State->Deadline = FPlatformTime::Seconds() + 60.0;
+	State->bPersistentDig = bPersistentDig;
 	State->ScreenshotHandle = UGameViewportClient::OnScreenshotCaptured().AddLambda(
 		[State](int32 Width, int32 Height, const TArray<FColor>& Pixels)
 		{
@@ -571,6 +691,22 @@ bool FSDFieldBenchmarkTest::RunTest(const FString& Parameters)
 	Controller->SetViewTarget(Camera);
 	ADD_LATENT_AUTOMATION_COMMAND(SDFieldGpuTests::FBenchmarkCommand(State));
 	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldBenchmarkTest, "SDFieldPhysics.Performance.Dynamic50",
+	EAutomationTestFlags::ClientContext | EAutomationTestFlags::PerfFilter)
+
+bool FSDFieldBenchmarkTest::RunTest(const FString& Parameters)
+{
+	return RunSDFieldBenchmark(this, false);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldDigBenchmarkTest, "SDFieldPhysics.Performance.DynamicDig",
+	EAutomationTestFlags::ClientContext | EAutomationTestFlags::PerfFilter)
+
+bool FSDFieldDigBenchmarkTest::RunTest(const FString& Parameters)
+{
+	return RunSDFieldBenchmark(this, true);
 }
 
 #endif

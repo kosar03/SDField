@@ -9,6 +9,20 @@ namespace
 		return FMath::IsFinite(Value.X) && FMath::IsFinite(Value.Y) && FMath::IsFinite(Value.Z);
 	}
 
+	bool CanSkipDistanceNode(const FSDFieldSpatialNode& Node, const FVector& Position, double BestDistance)
+	{
+		if (!Node.bBoundsUsable || Position.GetAbs().GetMax() > 1.0e70)
+		{
+			return false;
+		}
+		const double DistanceSquared = Node.Bounds.ComputeSquaredDistanceToPoint(Position);
+		const double Magnitude = FMath::Max3(Position.GetAbs().GetMax(),
+			Node.Bounds.Min.GetAbs().GetMax(), Node.Bounds.Max.GetAbs().GetMax());
+		const double Margin = Magnitude * std::numeric_limits<double>::epsilon() * 128.0 + UE_KINDA_SMALL_NUMBER;
+		const double LowerBound = FMath::Max(0.0, FMath::Sqrt(DistanceSquared) - Margin) * Node.MinDistanceScale;
+		return FMath::IsFinite(LowerBound) && LowerBound > 0.0 && LowerBound > BestDistance + Margin;
+	}
+
 	int32 SampleIndex(int32 X, int32 Y, int32 Z)
 	{
 		return X + 5 * (Y + 5 * Z);
@@ -126,7 +140,8 @@ bool FSDFieldScene::IsValidEdit(const FSDFieldEdit& Edit)
 	return (Edit.Shape == ESDFieldShape::Sphere || Edit.Shape == ESDFieldShape::Box
 			|| Edit.Shape == ESDFieldShape::Capsule)
 		&& (Edit.Operation == ESDFieldOperation::Union || Edit.Operation == ESDFieldOperation::Intersection
-			|| Edit.Operation == ESDFieldOperation::Difference)
+			|| Edit.Operation == ESDFieldOperation::Difference || Edit.Operation == ESDFieldOperation::Obstacle
+			|| Edit.Operation == ESDFieldOperation::Dig)
 		&& IsFiniteVector(Edit.Transform.GetLocation()) && IsFiniteVector(Scale)
 		&& !Rotation.ContainsNaN() && Rotation.IsNormalized()
 		&& FMath::Abs(Scale.X) > UE_SMALL_NUMBER && FMath::Abs(Scale.Y) > UE_SMALL_NUMBER
@@ -298,6 +313,8 @@ void FSDFieldScene::RefitSpatialNode(int32 NodeIndex)
 			&& Scale.GetMax() <= 1.0e70 && Extent.GetMax() <= 1.0e70;
 		Node.MinDistanceScale = FMath::Min3(Scale.X, Scale.Y, Scale.Z) / Scale.GetMax();
 		Node.bUnionOnly = Edit.Operation == ESDFieldOperation::Union;
+		Node.bDigOnly = Edit.Operation == ESDFieldOperation::Dig;
+		Node.bContainsDig = Node.bDigOnly;
 	}
 	else
 	{
@@ -307,6 +324,8 @@ void FSDFieldScene::RefitSpatialNode(int32 NodeIndex)
 		Node.Bounds = Left.Bounds + Right.Bounds;
 		Node.MinDistanceScale = FMath::Min(Left.MinDistanceScale, Right.MinDistanceScale);
 		Node.bUnionOnly = Left.bUnionOnly && Right.bUnionOnly;
+		Node.bDigOnly = Left.bDigOnly && Right.bDigOnly;
+		Node.bContainsDig = Left.bContainsDig || Right.bContainsDig;
 	}
 }
 
@@ -419,12 +438,38 @@ double FSDFieldScene::EvaluateEdit(const FSDFieldEdit& Edit, const FVector& Posi
 
 bool FSDFieldScene::Evaluate(const FVector& Position, double& OutDistance) const
 {
-	if (!IsFiniteVector(Position))
+	return EvaluateInternal(Position, OutDistance, nullptr, true);
+}
+
+bool FSDFieldScene::EvaluateWithSource(const FVector& Position, double& OutDistance, int32& OutEditIndex) const
+{
+	return EvaluateInternal(Position, OutDistance, &OutEditIndex, true);
+}
+
+bool FSDFieldScene::EvaluateTerrain(const FVector& Position, double& OutDistance) const
+{
+	return EvaluateInternal(Position, OutDistance, nullptr, false);
+}
+
+bool FSDFieldScene::EvaluateTerrainWithSource(const FVector& Position, double& OutDistance, int32& OutEditIndex) const
+{
+	return EvaluateInternal(Position, OutDistance, &OutEditIndex, false);
+}
+
+bool FSDFieldScene::EvaluateObstacle(int32 EditIndex, const FVector& Position, double& OutDistance) const
+{
+	if (!Edits.IsValidIndex(EditIndex) || Edits[EditIndex].Operation != ESDFieldOperation::Obstacle
+		|| !IsFiniteVector(Position))
 	{
 		return false;
 	}
-	bool bHasField = false;
-	double Distance = 0.0;
+	double Distance = EvaluateEdit(Edits[EditIndex], Position);
+	if (!FMath::IsFinite(Distance))
+	{
+		return false;
+	}
+	bool bHasDig = false;
+	double DigDistance = 0.0;
 	TArray<int32, TInlineAllocator<64>> Stack;
 	if (!SpatialNodes.IsEmpty())
 	{
@@ -433,17 +478,56 @@ bool FSDFieldScene::Evaluate(const FVector& Position, double& OutDistance) const
 	while (!Stack.IsEmpty())
 	{
 		const FSDFieldSpatialNode& Node = SpatialNodes[Stack.Pop(EAllowShrinking::No)];
-		if (bHasField && Node.bUnionOnly && Node.bBoundsUsable && Position.GetAbs().GetMax() <= 1.0e70)
+		if (!Node.bContainsDig || (bHasDig && CanSkipDistanceNode(Node, Position, DigDistance)))
 		{
-			const double DistanceSquared = Node.Bounds.ComputeSquaredDistanceToPoint(Position);
-			const double Magnitude = FMath::Max3(Position.GetAbs().GetMax(),
-				Node.Bounds.Min.GetAbs().GetMax(), Node.Bounds.Max.GetAbs().GetMax());
-			const double Margin = Magnitude * std::numeric_limits<double>::epsilon() * 128.0 + UE_KINDA_SMALL_NUMBER;
-			const double LowerBound = FMath::Max(0.0, FMath::Sqrt(DistanceSquared) - Margin) * Node.MinDistanceScale;
-			if (FMath::IsFinite(LowerBound) && LowerBound > 0.0 && LowerBound > Distance + Margin)
-			{
-				continue;
-			}
+			continue;
+		}
+		if (Node.EditIndex == INDEX_NONE)
+		{
+			Stack.Add(Node.Right);
+			Stack.Add(Node.Left);
+			continue;
+		}
+		const double Value = EvaluateEdit(Edits[Node.EditIndex], Position);
+		if (!FMath::IsFinite(Value))
+		{
+			return false;
+		}
+		DigDistance = bHasDig ? FMath::Min(DigDistance, Value) : Value;
+		bHasDig = true;
+	}
+	OutDistance = bHasDig ? FMath::Max(Distance, -DigDistance) : Distance;
+	return true;
+}
+
+bool FSDFieldScene::EvaluateInternal(const FVector& Position, double& OutDistance, int32* OutEditIndex,
+	bool bIncludeObstacles) const
+{
+	if (!IsFiniteVector(Position))
+	{
+		return false;
+	}
+	bool bHasField = false;
+	double Distance = 0.0;
+	int32 SourceIndex = INDEX_NONE;
+	bool bHasObstacle = false;
+	double ObstacleDistance = 0.0;
+	int32 ObstacleSource = INDEX_NONE;
+	bool bHasDig = false;
+	double DigDistance = 0.0;
+	int32 DigSource = INDEX_NONE;
+	TArray<int32, TInlineAllocator<64>> Stack;
+	if (!SpatialNodes.IsEmpty())
+	{
+		Stack.Add(0);
+	}
+	while (!Stack.IsEmpty())
+	{
+		const FSDFieldSpatialNode& Node = SpatialNodes[Stack.Pop(EAllowShrinking::No)];
+		if ((bHasField && Node.bUnionOnly && CanSkipDistanceNode(Node, Position, Distance))
+			|| (bHasDig && Node.bDigOnly && CanSkipDistanceNode(Node, Position, DigDistance)))
+		{
+			continue;
 		}
 		if (Node.EditIndex == INDEX_NONE)
 		{
@@ -452,6 +536,39 @@ bool FSDFieldScene::Evaluate(const FVector& Position, double& OutDistance) const
 			continue;
 		}
 		const FSDFieldEdit& Edit = Edits[Node.EditIndex];
+		if (Edit.Operation == ESDFieldOperation::Dig)
+		{
+			const double Value = EvaluateEdit(Edit, Position);
+			if (!FMath::IsFinite(Value))
+			{
+				return false;
+			}
+			if (!bHasDig || Value < DigDistance)
+			{
+				DigDistance = Value;
+				DigSource = Node.EditIndex;
+				bHasDig = true;
+			}
+			continue;
+		}
+		if (Edit.Operation == ESDFieldOperation::Obstacle)
+		{
+			if (bIncludeObstacles)
+			{
+				const double Value = EvaluateEdit(Edit, Position);
+				if (!FMath::IsFinite(Value))
+				{
+					return false;
+				}
+				if (!bHasObstacle || Value < ObstacleDistance)
+				{
+					ObstacleDistance = Value;
+					ObstacleSource = Node.EditIndex;
+					bHasObstacle = true;
+				}
+			}
+			continue;
+		}
 		if (!bHasField && Edit.Operation != ESDFieldOperation::Union)
 		{
 			continue;
@@ -464,24 +581,52 @@ bool FSDFieldScene::Evaluate(const FVector& Position, double& OutDistance) const
 		if (!bHasField)
 		{
 			Distance = Value;
+			SourceIndex = Node.EditIndex;
 			bHasField = true;
 		}
 		else if (Edit.Operation == ESDFieldOperation::Union)
 		{
+			if (Value < Distance)
+			{
+				SourceIndex = Node.EditIndex;
+			}
 			Distance = FMath::Min(Distance, Value);
 		}
 		else if (Edit.Operation == ESDFieldOperation::Intersection)
 		{
+			if (Value > Distance)
+			{
+				SourceIndex = Node.EditIndex;
+			}
 			Distance = FMath::Max(Distance, Value);
 		}
 		else
 		{
+			if (-Value > Distance)
+			{
+				SourceIndex = Node.EditIndex;
+			}
 			Distance = FMath::Max(Distance, -Value);
 		}
+	}
+	if (bHasObstacle && (!bHasField || ObstacleDistance < Distance))
+	{
+		Distance = ObstacleDistance;
+		SourceIndex = ObstacleSource;
+		bHasField = true;
+	}
+	if (bHasField && bHasDig && -DigDistance > Distance)
+	{
+		Distance = -DigDistance;
+		SourceIndex = DigSource;
 	}
 	if (bHasField)
 	{
 		OutDistance = Distance;
+		if (OutEditIndex)
+		{
+			*OutEditIndex = SourceIndex;
+		}
 	}
 	return bHasField;
 }

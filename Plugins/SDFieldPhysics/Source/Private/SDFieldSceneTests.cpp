@@ -5,6 +5,7 @@
 #include "SDFieldClipmap.h"
 #include "SDFieldCollisionMesh.h"
 #include "SDFieldChanges.h"
+#include "SDFieldDigHistory.h"
 #include "Misc/AutomationTest.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldSceneTest, "SDFieldPhysics.Scene.Queries",
@@ -17,6 +18,7 @@ bool FSDFieldSceneTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Empty scene has no distance"), Scene.Evaluate(FVector::ZeroVector, Distance));
 
 	FSDFieldEdit Sphere;
+	Sphere.Operation = ESDFieldOperation::Union;
 	Sphere.Dimensions = FVector(10.0);
 	TestTrue(TEXT("Add sphere"), Scene.AddEdit(Sphere));
 	TestTrue(TEXT("Evaluate sphere"), Scene.Evaluate(FVector(15, 0, 0), Distance));
@@ -38,6 +40,7 @@ bool FSDFieldSceneTest::RunTest(const FString& Parameters)
 	Box.Operation = ESDFieldOperation::Difference;
 	TestTrue(TEXT("Restore subtraction"), Scene.AddEdit(Box));
 	FSDFieldEdit SmallSphere;
+	SmallSphere.Operation = ESDFieldOperation::Union;
 	SmallSphere.Dimensions = FVector(1.0);
 	TestTrue(TEXT("Add union after subtraction"), Scene.AddEdit(SmallSphere));
 	TestTrue(TEXT("Evaluate ordered union"), Scene.Evaluate(FVector::ZeroVector, Distance));
@@ -67,6 +70,241 @@ bool FSDFieldSceneTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Reject singular transform"), Scene.UpdateEdit(0, Sphere));
 	TestTrue(TEXT("Invalid update leaves scene intact"), Scene.Evaluate(FVector(30, 0, 0), Distance));
 	TestTrue(TEXT("Previous edit retained"), FMath::IsNearlyEqual(Distance, 5.0));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldCollisionSourceTest, "SDFieldPhysics.Scene.CollisionSource",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSDFieldCollisionSourceTest::RunTest(const FString& Parameters)
+{
+	FSDFieldScene Scene;
+	FSDFieldEdit Ground;
+	Ground.Shape = ESDFieldShape::Box;
+	Ground.Operation = ESDFieldOperation::Union;
+	Ground.Dimensions = FVector(100, 100, 50);
+	TestTrue(TEXT("Add ground"), Scene.AddEdit(Ground));
+	FSDFieldEdit Cutter;
+	Cutter.Operation = ESDFieldOperation::Dig;
+	Cutter.Dimensions = FVector(30);
+	Cutter.Transform.SetLocation(FVector(0, 0, 40));
+	Cutter.bSimulatePhysics = true;
+	TestTrue(TEXT("Add dynamic cutter"), Scene.AddEdit(Cutter));
+	double Distance = 0.0;
+	int32 Source = INDEX_NONE;
+	TestTrue(TEXT("Evaluate cutter boundary"), Scene.EvaluateWithSource(FVector(0, 0, 20), Distance, Source));
+	TestEqual(TEXT("Cutter determines boundary"), Source, 1);
+	TestTrue(TEXT("Evaluate uncut boundary"), Scene.EvaluateWithSource(FVector(80, 0, 49), Distance, Source));
+	TestEqual(TEXT("Ground determines uncut boundary"), Source, 0);
+
+	FSDFieldCollisionMesh Mesh;
+	FString Error;
+	TestTrue(TEXT("Build combined collision"), SDFieldCollisionMesh::Build(
+		Scene, FIntVector(0, 0, 0), 16, 10.0, Mesh, Error));
+	TestEqual(TEXT("Every triangle has provenance"), Mesh.SurfaceEditIndices.Num(), Mesh.Indices.Num() / 3);
+	TestFalse(TEXT("Dug terrain produces collision geometry"), Mesh.Indices.IsEmpty());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldDynamicCollisionTest, "SDFieldPhysics.Scene.DynamicObstacleCollision",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSDFieldDynamicCollisionTest::RunTest(const FString& Parameters)
+{
+	FSDFieldScene Scene;
+	FSDFieldEdit Obstacle;
+	Obstacle.Shape = ESDFieldShape::Box;
+	Obstacle.Dimensions = FVector(50, 40, 30);
+	Obstacle.Transform = FTransform(FRotator(0, 45, 0), FVector(100, 20, 0), FVector(-2, 1, 1));
+	Obstacle.bSimulatePhysics = true;
+	TestTrue(TEXT("Add dynamic obstacle"), Scene.AddEdit(Obstacle));
+	FSDFieldEdit Dig;
+	Dig.Operation = ESDFieldOperation::Dig;
+	Dig.Dimensions = FVector(20);
+	Dig.Transform.SetLocation(Obstacle.Transform.GetLocation());
+	TestTrue(TEXT("Add cutter"), Scene.AddEdit(Dig));
+	FSDFieldDynamicCollision Collision;
+	FString Error;
+	TestTrue(TEXT("Build carved dynamic collision"), SDFieldCollisionMesh::BuildDynamicObstacle(Scene, 0, 10.0, Collision, Error));
+	auto Contains = [&Collision](const FVector& Point)
+	{
+		return Collision.Convexes.ContainsByPredicate([&Point](const TArray<FVector>& Vertices)
+			{ return FBox(Vertices).IsInsideOrOn(Point); });
+	};
+	TestFalse(TEXT("Dig removes the center from collision"), Contains(FVector::ZeroVector));
+	TestTrue(TEXT("Uncut part remains solid"), Contains(FVector(70, 0, 0)));
+	for (ESDFieldShape Shape : { ESDFieldShape::Sphere, ESDFieldShape::Capsule })
+	{
+		Obstacle.Shape = Shape;
+		Obstacle.Dimensions = FVector(50, 40, 80);
+		TestTrue(TEXT("Update dynamic obstacle shape"), Scene.UpdateEdit(0, Obstacle));
+		TestTrue(TEXT("Build carved scaled obstacle"), SDFieldCollisionMesh::BuildDynamicObstacle(Scene, 0, 10.0, Collision, Error));
+		TestFalse(TEXT("Dig removes the center of the scaled shape"), Contains(FVector::ZeroVector));
+		TestTrue(TEXT("The scaled shape retains an uncut region"), Contains(FVector(70, 0, 0)));
+	}
+	Dig.Dimensions = FVector(1000);
+	TestTrue(TEXT("Update cutter"), Scene.UpdateEdit(1, Dig));
+	TestTrue(TEXT("Build completely dug obstacle"), SDFieldCollisionMesh::BuildDynamicObstacle(Scene, 0, 10.0, Collision, Error));
+	TestTrue(TEXT("Fully dug obstacle has no convex collision"), Collision.Convexes.IsEmpty());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldDigSpatialPruningTest, "SDFieldPhysics.Scene.DigSpatialPruning",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSDFieldDigSpatialPruningTest::RunTest(const FString& Parameters)
+{
+	FSDFieldEdit Obstacle;
+	Obstacle.Shape = ESDFieldShape::Box;
+	Obstacle.Dimensions = FVector(250);
+	FSDFieldScene Scene;
+	TestTrue(TEXT("Add obstacle"), Scene.AddEdit(Obstacle));
+	TArray<FSDFieldScene> Individual;
+	FRandomStream Random(497);
+	for (int32 Index = 0; Index < 48; ++Index)
+	{
+		FSDFieldEdit Dig;
+		Dig.Operation = ESDFieldOperation::Dig;
+		Dig.Shape = static_cast<ESDFieldShape>(Index % 3);
+		Dig.Dimensions = FVector(15, 20, 35);
+		Dig.Transform = FTransform(FRotator(Index * 7.0, Index * 11.0, Index * 5.0),
+			FVector(Random.FRandRange(-400, 400), Random.FRandRange(-400, 400), Random.FRandRange(-400, 400)),
+			FVector(Index % 2 ? -2.0 : 1.0, 0.75, 1.5));
+		TestTrue(TEXT("Add Dig"), Scene.AddEdit(Dig));
+		FSDFieldScene& One = Individual.AddDefaulted_GetRef();
+		TestTrue(TEXT("Add individual obstacle"), One.AddEdit(Obstacle));
+		TestTrue(TEXT("Add individual Dig"), One.AddEdit(Dig));
+	}
+	for (int32 Index = 0; Index < 100; ++Index)
+	{
+		const FVector Point(Random.FRandRange(-450, 450), Random.FRandRange(-450, 450), Random.FRandRange(-450, 450));
+		double Expected = TNumericLimits<double>::Lowest();
+		for (const FSDFieldScene& One : Individual)
+		{
+			double Distance = 0.0;
+			if (!One.EvaluateObstacle(0, Point, Distance))
+			{
+				AddError(TEXT("Individual Dig evaluation failed."));
+				return false;
+			}
+			Expected = FMath::Max(Expected, Distance);
+		}
+		double ObstacleDistance = 0.0;
+		double SceneDistance = 0.0;
+		if (!Scene.EvaluateObstacle(0, Point, ObstacleDistance) || !Scene.Evaluate(Point, SceneDistance)
+			|| !FMath::IsNearlyEqual(ObstacleDistance, Expected, 1.e-8)
+			|| !FMath::IsNearlyEqual(SceneDistance, Expected, 1.e-8))
+		{
+			AddError(FString::Printf(TEXT("Dig pruning changed the distance at sample %d."), Index));
+			return false;
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldInteractionModesTest, "SDFieldPhysics.Scene.InteractionModes",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSDFieldInteractionModesTest::RunTest(const FString& Parameters)
+{
+	FSDFieldScene Scene;
+	FSDFieldEdit Ground;
+	Ground.Operation = ESDFieldOperation::Union;
+	Ground.Shape = ESDFieldShape::Box;
+	Ground.Dimensions = FVector(100);
+	TestTrue(TEXT("Add fused ground"), Scene.AddEdit(Ground));
+	FSDFieldEdit Obstacle;
+	Obstacle.Dimensions = FVector(20);
+	TestTrue(TEXT("Obstacle is default and can be added"), Scene.AddEdit(Obstacle));
+	FSDFieldEdit Dig;
+	Dig.Operation = ESDFieldOperation::Dig;
+	Dig.Dimensions = FVector(50);
+	TestTrue(TEXT("Add dig edit"), Scene.AddEdit(Dig));
+	double Distance = 0.0;
+	int32 Source = INDEX_NONE;
+	TestTrue(TEXT("Evaluate dug terrain"), Scene.EvaluateTerrainWithSource(FVector::ZeroVector, Distance, Source));
+	TestTrue(TEXT("Dig removes terrain inside its shape"), Distance > 0.0 && Source == 2);
+	TestTrue(TEXT("Evaluate dug obstacle"), Scene.EvaluateWithSource(FVector::ZeroVector, Distance, Source));
+	TestTrue(TEXT("Dig cuts obstacles as well"), Distance > 0.0 && Source == 2);
+	TestTrue(TEXT("Evaluate excavated area outside obstacle"), Scene.Evaluate(FVector(40, 0, 0), Distance));
+	TestTrue(TEXT("Excavated area remains empty"), Distance > 0.0);
+	FSDFieldScene ObstacleScene;
+	TestTrue(TEXT("Add Dig before obstacle"), ObstacleScene.AddEdit(Dig));
+	Obstacle.Dimensions = FVector(100);
+	TestTrue(TEXT("Add obstacle after Dig"), ObstacleScene.AddEdit(Obstacle));
+	TestTrue(TEXT("Dig affects obstacles regardless of order"),
+		ObstacleScene.Evaluate(FVector::ZeroVector, Distance) && Distance > 0.0);
+	TestTrue(TEXT("Uncut obstacle remains solid"),
+		ObstacleScene.Evaluate(FVector(80, 0, 0), Distance) && Distance < 0.0);
+
+	FSDFieldScene IntersectionScene;
+	TestTrue(TEXT("Add intersection ground"), IntersectionScene.AddEdit(Ground));
+	FSDFieldEdit Clip;
+	Clip.Operation = ESDFieldOperation::Intersection;
+	Clip.Dimensions = FVector(60);
+	TestTrue(TEXT("Add intersection"), IntersectionScene.AddEdit(Clip));
+	TestTrue(TEXT("Evaluate inside intersection"), IntersectionScene.Evaluate(FVector::ZeroVector, Distance));
+	TestTrue(TEXT("Intersection retains overlap"), Distance < 0.0);
+	TestTrue(TEXT("Evaluate outside intersection"), IntersectionScene.Evaluate(FVector(80, 0, 0), Distance));
+	TestTrue(TEXT("Intersection removes non-overlap"), Distance > 0.0);
+	Clip.Operation = ESDFieldOperation::Difference;
+	TestTrue(TEXT("Replace intersection with difference"), IntersectionScene.UpdateEdit(1, Clip));
+	TestTrue(TEXT("Evaluate difference center"), IntersectionScene.Evaluate(FVector::ZeroVector, Distance));
+	TestTrue(TEXT("Difference removes center"), Distance > 0.0);
+	TestTrue(TEXT("Evaluate difference exterior"), IntersectionScene.Evaluate(FVector(80, 0, 0), Distance));
+	TestTrue(TEXT("Difference preserves ground outside cutter"), Distance < 0.0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSDFieldDigHistoryTest, "SDFieldPhysics.Scene.DigHistory",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSDFieldDigHistoryTest::RunTest(const FString& Parameters)
+{
+	FSDFieldDigHistory History;
+	TArray<FSDFieldEdit> Edits;
+	FSDFieldEdit Ground;
+	Ground.Operation = ESDFieldOperation::Union;
+	Ground.Shape = ESDFieldShape::Box;
+	Ground.Dimensions = FVector(100);
+	Edits.Add(Ground);
+	FSDFieldEdit Dig;
+	Dig.Operation = ESDFieldOperation::Dig;
+	Dig.Dimensions = FVector(20);
+	Dig.bPersistentDig = true;
+	Edits.Add(Dig);
+	auto NoBody = [](int32) -> UPrimitiveComponent* { return nullptr; };
+	bool bChanged = false;
+	FString Error;
+	TestTrue(TEXT("Record initial dig"), History.Update(Edits, NoBody, 10.0, 20, bChanged, Error));
+	TestTrue(TEXT("Initial stamp added"), bChanged && History.Num() == 1);
+	Edits[1].Transform.SetLocation(FVector(80, 0, 0));
+	TestTrue(TEXT("Record moved dig"), History.Update(Edits, NoBody, 10.0, 20, bChanged, Error));
+	TestTrue(TEXT("Movement creates intermediate stamps"), bChanged && History.Num() == 9);
+	TArray<FSDFieldEdit> Combined = Edits;
+	History.AppendEdits(Combined);
+	FSDFieldScene Scene;
+	TestTrue(TEXT("Build persistent scene"), Scene.SetEdits(Combined));
+	double Distance = 0.0;
+	TestTrue(TEXT("Evaluate old hole"), Scene.EvaluateTerrain(FVector::ZeroVector, Distance) && Distance > 0.0);
+	TestTrue(TEXT("Evaluate path midpoint"), Scene.EvaluateTerrain(FVector(40, 0, 0), Distance) && Distance > 0.0);
+	TestTrue(TEXT("Evaluate current hole"), Scene.EvaluateTerrain(FVector(80, 0, 0), Distance) && Distance > 0.0);
+	Edits[1].bPersistentDig = false;
+	Edits[1].Transform.SetLocation(FVector(0, 60, 0));
+	TestTrue(TEXT("Switch back to following"), History.Update(Edits, NoBody, 10.0, 20, bChanged, Error));
+	Combined = Edits;
+	History.AppendEdits(Combined);
+	TestTrue(TEXT("Build scene after switching modes"), Scene.SetEdits(Combined));
+	TestTrue(TEXT("Previously dug path remains"), Scene.EvaluateTerrain(FVector(40, 0, 0), Distance) && Distance > 0.0);
+	History.Reset();
+	TestTrue(TEXT("Build reset scene"), Scene.SetEdits(Edits));
+	TestTrue(TEXT("Reset removes the old path"), Scene.EvaluateTerrain(FVector(40, 0, 0), Distance) && Distance < 0.0);
+
+	Edits[1].bPersistentDig = true;
+	TestTrue(TEXT("Record with limited budget"), History.Update(Edits, NoBody, 10.0, 1, bChanged, Error));
+	Edits[1].Transform.SetLocation(FVector(80, 60, 0));
+	TestFalse(TEXT("Report exhausted stamp budget"), History.Update(Edits, NoBody, 10.0, 1, bChanged, Error));
+	TestTrue(TEXT("Failed update preserves existing stamps"), !Error.IsEmpty() && History.Num() == 1);
 	return true;
 }
 
@@ -142,6 +380,7 @@ bool FSDFieldCapsuleTest::RunTest(const FString& Parameters)
 	FSDFieldScene Scene;
 	FSDFieldEdit Capsule;
 	Capsule.Shape = ESDFieldShape::Capsule;
+	Capsule.Operation = ESDFieldOperation::Union;
 	Capsule.Dimensions = FVector(2, 0, 5);
 	TestTrue(TEXT("Add capsule"), Scene.AddEdit(Capsule));
 	double Distance = 0.0;
@@ -184,6 +423,7 @@ bool FSDFieldCapsuleTest::RunTest(const FString& Parameters)
 
 	FSDFieldScene DifferenceScene;
 	FSDFieldEdit Sphere;
+	Sphere.Operation = ESDFieldOperation::Union;
 	Sphere.Dimensions = FVector(10);
 	TestTrue(TEXT("Add sphere for capsule subtraction"), DifferenceScene.AddEdit(Sphere));
 	Capsule.Operation = ESDFieldOperation::Difference;
@@ -231,6 +471,7 @@ bool FSDFieldCacheInvalidationTest::RunTest(const FString& Parameters)
 {
 	FSDFieldScene Scene;
 	FSDFieldEdit Sphere;
+	Sphere.Operation = ESDFieldOperation::Union;
 	Sphere.Dimensions = FVector(10);
 	TestTrue(TEXT("Add first sphere"), Scene.AddEdit(Sphere));
 	Sphere.Transform.SetLocation(FVector(100, 0, 0));
@@ -246,6 +487,7 @@ bool FSDFieldCacheInvalidationTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Old location re-evaluated"), Scene.EvaluateCached(FVector(109, 1, 1), Distance));
 	TestTrue(TEXT("Old sphere no longer contributes"), Distance > 80.0);
 	FSDFieldEdit Nearby;
+	Nearby.Operation = ESDFieldOperation::Union;
 	Nearby.Dimensions = FVector(5);
 	Nearby.Transform.SetLocation(FVector(10, 0, 0));
 	TestTrue(TEXT("Append nearby union"), Scene.AddEdit(Nearby));
@@ -375,6 +617,7 @@ bool FSDFieldDirtyBoundsTest::RunTest(const FString& Parameters)
 {
 	TArray<FSDFieldEdit> OldEdits;
 	FSDFieldEdit Sphere;
+	Sphere.Operation = ESDFieldOperation::Union;
 	Sphere.Dimensions = FVector(100);
 	OldEdits.Add(Sphere);
 	FSDFieldEdit Cut;
@@ -550,6 +793,7 @@ bool FSDFieldCollisionMeshTest::RunTest(const FString& Parameters)
 {
 	FSDFieldScene Scene;
 	FSDFieldEdit Sphere;
+	Sphere.Operation = ESDFieldOperation::Union;
 	Sphere.Dimensions = FVector(5.7);
 	Sphere.Transform.SetLocation(FVector(16.25, 8.25, 8.25));
 	TestTrue(TEXT("Add collision sphere"), Scene.AddEdit(Sphere));
@@ -603,6 +847,7 @@ bool FSDFieldCollisionMeshTest::RunTest(const FString& Parameters)
 	FSDFieldScene GroundScene;
 	FSDFieldEdit Ground;
 	Ground.Shape = ESDFieldShape::Box;
+	Ground.Operation = ESDFieldOperation::Union;
 	Ground.Dimensions = FVector(250, 250, 30);
 	Ground.Transform.SetLocation(FVector(0, 0, -30));
 	TestTrue(TEXT("Add ground box"), GroundScene.AddEdit(Ground));

@@ -109,7 +109,7 @@ namespace SDFieldGpu
 				Min = FVector::ZeroVector;
 				Max = FVector::ZeroVector;
 			}
-			const int32 Flags = (bUsable ? 1 : 0) | (Node.bUnionOnly ? 2 : 0);
+			const int32 Flags = (bUsable ? 1 : 0) | (Node.bUnionOnly ? 2 : 0) | (Node.bDigOnly ? 4 : 0);
 			OutNodes.Add({ FVector4f(FVector3f(Min), static_cast<float>(Node.MinDistanceScale * 0.99999)),
 				FVector4f(FVector3f(Max), static_cast<float>(Flags)),
 				FIntVector4(Node.Left, Node.Right, Node.EditIndex, Node.Escape) });
@@ -233,9 +233,10 @@ bool FSDFieldGpuEvaluationTest::RunTest(const FString& Parameters)
 		FSDFieldEdit Edit;
 		Edit.Shape = static_cast<ESDFieldShape>(Index % 3);
 		Edit.Operation = Index == 1 ? ESDFieldOperation::Difference
-			: Index == 2 ? ESDFieldOperation::Intersection : ESDFieldOperation::Union;
+			: Index == 2 ? ESDFieldOperation::Intersection : Index == 3 ? ESDFieldOperation::Obstacle
+			: Index == 4 ? ESDFieldOperation::Dig : ESDFieldOperation::Union;
 		Edit.Dimensions = FVector(20, 15, 35);
-		const FVector Offset = Index < 3 ? FVector(Index * 15 - 15, 0, 0)
+		const FVector Offset = Index < 5 ? FVector(Index * 15 - 15, 0, 0)
 			: FVector(Index * 35 + 400, (Index % 4) * 55 - 80, (Index % 3) * 40 - 40);
 		Edit.Transform = FTransform(FRotator(Index * 11.0, Index * 17.0, Index * 5.0), Anchor + Offset,
 			FVector(1.0, 0.6 + (Index % 3) * 0.4, Index % 2 == 0 ? -1.5 : 1.5));
@@ -245,6 +246,18 @@ bool FSDFieldGpuEvaluationTest::RunTest(const FString& Parameters)
 		if (!TestScene.AddEdit(Edit))
 		{
 			AddError(TEXT("Could not construct GPU reference scene."));
+			return false;
+		}
+	}
+	for (int32 Index = 0; Index < 32; ++Index)
+	{
+		FSDFieldEdit Dig;
+		Dig.Operation = ESDFieldOperation::Dig;
+		Dig.Dimensions = FVector(20);
+		Dig.Transform.SetLocation(Anchor + FVector(Index * 30 - 480, 150, (Index % 3 - 1) * 50));
+		if (!TestScene.AddEdit(Dig))
+		{
+			AddError(TEXT("Could not add GPU Dig reference edits."));
 			return false;
 		}
 	}

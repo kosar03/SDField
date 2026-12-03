@@ -7,9 +7,12 @@
 #include "SDFieldDebugActor.generated.h"
 
 class FSDFieldGpuScene;
+class FSDFieldDigHistory;
 struct FSDFieldGpuSettings;
 class USDFieldCollisionComponent;
 class UPrimitiveComponent;
+class UBodySetup;
+struct FSDFieldDynamicCollision;
 
 struct FSDFieldDebugBox
 {
@@ -28,6 +31,7 @@ public:
 	bool BuildPreview(const TArray<FSDFieldEdit>& Edits, const FVector& Extent, int32 Resolution);
 	const TArray<FVector>& GetSurfacePoints() const { return SurfacePoints; }
 	void SetGpuScene(const FSDFieldScene& Scene, const FSDFieldGpuSettings& Settings);
+	void UpdateGpuScene(const FSDFieldScene& Scene);
 	void UpdateGpuEdits(const TArray<FSDFieldEdit>& Edits, const TArray<int32>& ChangedIndices);
 	void DisableGpuScene();
 	void UpdateSpatialDebug(const FSDFieldScene& Scene, bool bShowNodes, bool bShowRay,
@@ -73,8 +77,9 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "SDF|Physics")
 	UPrimitiveComponent* GetDynamicBody(int32 EditIndex) const;
+	bool BuildScene(FSDFieldScene& OutScene) const;
 
-	/** SDF primitives and boolean operations applied in array order. */
+	/** Ordered fused SDF operations and independent Obstacles; Dig is applied to all solids after the ordered operations. */
 	UPROPERTY(EditAnywhere, Category = "SDF")
 	TArray<FSDFieldEdit> 			Edits;
 
@@ -122,6 +127,14 @@ public:
 	UPROPERTY(EditAnywhere, Category = "SDF|Rendering")
 	FLinearColor 					SurfaceColor = FLinearColor(0.0f, 0.8f, 1.0f);
 
+	/** Maximum spacing in local centimeters between persistent Dig stamps. */
+	UPROPERTY(EditAnywhere, Category = "SDF|Dig", meta = (ClampMin = "0.01"))
+	double DigStampSpacing = 25.0;
+
+	/** Maximum number of persistent Dig stamps retained during this game session. */
+	UPROPERTY(EditAnywhere, Category = "SDF|Dig", meta = (ClampMin = "1", ClampMax = "32768"))
+	int32 MaxPersistentDigStamps = 4096;
+
 	/** Show the BVH bounding boxes of the SDF edit spatial index; a large number of nodes increases debug draw cost. */
 	UPROPERTY(EditAnywhere, Category = "SDF|Debug")
 	bool 							bShowBVH = false;
@@ -142,7 +155,7 @@ public:
 	UPROPERTY(EditAnywhere, Category = "SDF|Debug", meta = (EditCondition = "bShowBVHRay", ClampMin = "0.0"))
 	double 							DebugRayLength = 600.0;
 
-	/** Generate Chaos chunked collision for the static SDF scene at runtime; does not affect GPU rendering. */
+	/** Generate Chaos chunked collision for fused geometry and static Obstacles; dynamic Obstacle/Dig collision remains active when disabled. */
 	UPROPERTY(EditAnywhere, Category = "SDF|Physics")
 	bool 							bGenerateCollision = true;
 
@@ -150,7 +163,7 @@ public:
 	UPROPERTY(EditAnywhere, Category = "SDF|Physics")
 	bool 							bWaitForCollisionBeforeSimulating = true;
 
-	/** Local-space voxel edge length (cm) of the collision mesh; smaller is finer but more expensive to generate. Independent of the render Cell Size. */
+	/** Local-space collision voxel edge length (cm); also controls the approximation of carved dynamic Obstacles. Independent of the render Cell Size. */
 	UPROPERTY(EditAnywhere, Category = "SDF|Physics", meta = (ClampMin = "0.01"))
 	double 							CollisionCellSize = 25.0;
 
@@ -166,17 +179,24 @@ public:
 	UPROPERTY(EditAnywhere, Category = "SDF|Physics", meta = (ClampMin = "1", ClampMax = "8192"))
 	int32 							MaxCollisionChunks = 1024;
 
-	/** Upper limit of collision chunks generated simultaneously on worker threads. */
+	/** Upper limit of simultaneous chunk builds and of simultaneous dynamic-obstacle collision builds. */
 	UPROPERTY(EditAnywhere, Category = "SDF|Physics", meta = (ClampMin = "1", ClampMax = "32"))
 	int32 							MaxConcurrentCollisionBuilds = 2;
 
-	/** Maximum number of collision chunk build tasks launched per frame; increase to update faster, at the cost of more resource usage. */
+	/** Maximum chunk builds and dynamic-obstacle collision builds launched per frame, respectively. */
 	UPROPERTY(EditAnywhere, Category = "SDF|Physics", meta = (ClampMin = "1", ClampMax = "32"))
 	int32 							MaxCollisionBuildsPerFrame = 2;
 
 private:
+	UPrimitiveComponent* GetEditBody(int32 EditIndex) const;
+	bool RecordDigHistory();
+	void SyncDigBodies();
 	void SynchronizeDynamicBodies();
 	void DestroyDynamicBody(int32 Index);
+	void UpdateDynamicObstacleCollisions(const FSDFieldScene& Scene);
+	void CompleteDynamicObstacleBuild(int32 Index, uint64 Generation, bool bSuccess,
+		FSDFieldDynamicCollision&& Result, FString&& Error);
+	void CommitDynamicObstacleCollisions();
 
 	UPROPERTY(VisibleAnywhere, Category = "SDF")
 	TObjectPtr<USDFieldDebugComponent> 		Preview;
@@ -189,5 +209,17 @@ private:
 	TArray<FVector> 						DynamicLinearVelocity;
 	TArray<FVector> 						DynamicAngularVelocity;
 	TArray<FVector> 						DynamicBakedScale;
+	TArray<uint8> 							DynamicCarvableCollision;
+	struct FDynamicCollisionState;
+	TArray<TSharedPtr<FDynamicCollisionState>> DynamicCollisionStates;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UBodySetup>> 			DynamicPendingBodySetups;
+	uint64									NextDynamicCollisionGeneration = 0;
+	bool									bDynamicCollisionNeedsRefresh = false;
+	bool									bReportedDynamicCollisionBudget = false;
 	bool 									bDynamicScaleSuspended = false;
+	TSharedPtr<FSDFieldDigHistory> 			DigHistory;
+	FString									LastDigHistoryError;
+	int32									MappedSceneEditCount = 0;
+	int32									LastSceneBaseEditCount = INDEX_NONE;
 };

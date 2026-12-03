@@ -1,30 +1,23 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+using System.IO;
+using UnrealBuildTool;
+
+public class SDFieldPhysics : ModuleRules
 {
-	"FileVersion": 3,
-	"Version": 1,
-	"VersionName": "1.0",
-	"FriendlyName": "SDFieldPhysics",
-	"Description": "A physics implementation based on SDF.",
-	"Category": "Other",
-	"CreatedBy": "kosar",
-	"CreatedByURL": "",
-	"DocsURL": "",
-	"MarketplaceURL": "",
-	"SupportURL": "",
-	"CanContainContent": true,
-	"IsBetaVersion": true,
-	"IsExperimentalVersion": false,
-	"Installed": false,
-	"Plugins": [
+	public SDFieldPhysics(ReadOnlyTargetRules Target) : base(Target)
+	{
+		PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
+		PrivateIncludePaths.Add(Path.Combine(EngineDirectory, "Source", "Runtime", "Renderer", "Internal"));
+		PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
+		PrivateDependencyModuleNames.AddRange(new[]
 		{
-			"Name": "ProceduralMeshComponent",
-			"Enabled": true
-		}
-	],
-	"Modules": [
-		{
-			"Name": "SDFieldPhysics",
-			"Type": "Runtime",
-			"LoadingPhase": "PostConfigInit"
-		}
-	]
+			"Projects",
+			"GeometryCore",
+			"ProceduralMeshComponent",
+			"RenderCore",
+			"Renderer",
+			"RHI"
+		});
+	}
 }

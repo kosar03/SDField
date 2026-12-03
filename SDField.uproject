@@ -1,0 +1,26 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "{FF89551C-43D7-E91F-CD76-B4A54FF69E9C}",
+	"Category": "",
+	"Description": "",
+	"Modules": [
+		{
+			"Name": "SDField",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ModelingToolsEditorMode",
+			"Enabled": true,
+			"TargetAllowList": [
+				"Editor"
+			]
+		},
+		{
+			"Name": "EditorTests",
+			"Enabled": true
+		}
+	]
+}

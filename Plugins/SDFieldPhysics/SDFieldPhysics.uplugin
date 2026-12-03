@@ -16,6 +16,10 @@
 	"Installed": false,
 	"Plugins": [
 		{
+			"Name": "Voxel",
+			"Enabled": true
+		},
+		{
 			"Name": "ProceduralMeshComponent",
 			"Enabled": true
 		}

@@ -22,7 +22,11 @@ public class SDFieldPhysics : ModuleRules
 		});
 		if (Target.bBuildEditor)
 		{
-			PrivateDependencyModuleNames.AddRange(new[] { "MeshConversion", "MeshDescription" });
+			PrivateDependencyModuleNames.AddRange(new[]
+			{
+				"MeshConversion", "MeshDescription", "UnrealEd", "Slate", "SlateCore",
+				"AdvancedPreviewScene", "InputCore", "VoxelCore"
+			});
 		}
 	}
 }

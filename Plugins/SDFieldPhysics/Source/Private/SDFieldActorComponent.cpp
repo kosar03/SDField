@@ -87,6 +87,12 @@ bool USDFieldActorComponent::CaptureInstances(TArray<FSDFieldInstance>& OutInsta
 	return true;
 }
 
+bool USDFieldActorComponent::RegisterWithField(AActor* Target)
+{
+	USDFieldCollisionComponent* CollisionComponent = IsValid(Target) ? Target->FindComponentByClass<USDFieldCollisionComponent>() : nullptr;
+	return RegisterWithField(CollisionComponent);
+}
+
 bool USDFieldActorComponent::RegisterWithField(USDFieldCollisionComponent* Target)
 {
 	check(IsInGameThread());
@@ -124,6 +130,13 @@ bool USDFieldActorComponent::RegisterWithField(USDFieldCollisionComponent* Targe
 	RegisteredField = NewField;
 	TargetField = Target;
 	return true;
+}
+
+bool USDFieldActorComponent::IsRegisteredWithField(USDFieldCollisionComponent* Target) const
+{
+	check(IsInGameThread());
+	return IsValid(Target) && Target->IsRegistered() && TargetField.Get() == Target &&
+		RegisteredField && RegisteredField == Target->GetField();
 }
 
 bool USDFieldActorComponent::RefreshField()

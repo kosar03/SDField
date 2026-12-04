@@ -44,7 +44,7 @@ bool USDFieldCollisionComponent::ComposeSamples(
 }
 
 bool USDFieldCollisionComponent::SampleVoxelVolume(
-	const FVoxelStackLayer Layer, const TArray<FVector>& WorldPositions,
+	const FVoxelStackLayer& Layer, const TArray<FVector>& WorldPositions,
 	TArray<float>& OutDistances, const int32 LOD)
 {
 	check(IsInGameThread());
@@ -62,9 +62,15 @@ bool USDFieldCollisionComponent::SampleVoxelVolume(
 	}
 	TArray<float> Distances;
 	Distances.Reserve(Samples.Num());
-	for (const FVoxelQueryResult& Sample : Samples)
+	for (int32 Index = 0; Index < Samples.Num(); ++Index)
 	{
-		Distances.Add(Sample.Value);
+		if (!FMath::IsFinite(Samples[Index].Value))
+		{
+			UE_LOG(LogSDFieldCollision, Error, TEXT("%s: Voxel layer returned nonfinite distance %g at sample %d (%s)."),
+				*GetPathName(), Samples[Index].Value, Index, *WorldPositions[Index].ToString());
+			return false;
+		}
+		Distances.Add(Samples[Index].Value);
 	}
 	return ComposeSamples(WorldPositions, Distances, OutDistances);
 }

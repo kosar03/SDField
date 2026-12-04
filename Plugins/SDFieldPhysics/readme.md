@@ -4,12 +4,16 @@
 
 插件不引用游戏项目模块，不自动修改建筑或星球的业务代码。当前不接管 Chaos，不创建 Voxel Stamp，也不触发星球重网格或碰撞网格重建。**尚未接入 RayCast / ShapeCast 和刚体解算；仅安装组件不会降低原有物理系统的开销。**
 
+历史问题与回答按主题整理在 [星球与建筑 SDF 问答](SDF_FAQ.md)，包含参数、空间哈希、采样、复杂度及后续 Cast 接入方案。
+
 ## 依赖与安装
 
 - Unreal Engine 5.6，C++20。
 - Voxel 插件：需要提供 `VoxelStackLayer.h` 和 `VoxelLayersBlueprintLibrary.h` 接口，用于可选调用的 `SampleVoxelVolume`。目前模块直接依赖 Voxel，因此即使只调用通用融合接口，也必须安装此插件。
 - 既有模块依赖还包括引擎的 GeometryCore、ProceduralMeshComponent、RenderCore、Renderer、RHI、Projects。
 - MeshConversion、MeshDescription 仅在 Editor 构建中依赖；Dedicated Server 不编译网格烘焙代码，不需要读取 MeshDescription 或 GPU 距离场。
+- 预览视口的 UnrealEd、Slate、SlateCore、AdvancedPreviewScene、InputCore 依赖及实现同样只用于 Editor。
+- Editor 中的真实 Voxel 体积层集成测试还直接依赖 VoxelCore；运行时调试绘制不依赖 UnrealEd 或 Slate。
 
 如果使用仅提供预编译二进制的 Voxel，需同时提供匹配引擎、平台、配置和宿主 Target 的二进制及 `.precompiled` 清单。Editor 可用不代表任意 Server Target 都已有对应清单；遇到 `Missing precompiled manifest for VoxelCore` 时，需要兼容的 Voxel Server 构建产物或完整源码，不能仅修改本插件的依赖声明解决。
 
@@ -30,6 +34,7 @@ PrivateDependencyModuleNames.Add("SDFieldPhysics");
 | [USDFieldMeshAsset](Source/Public/SDFieldMeshAsset.h) | 保存单个 StaticMesh 的本地空间 CPU SDF，并提供编辑器烘焙入口 |
 | [USDFieldActorComponent](Source/Public/SDFieldActorComponent.h) | 收集 Actor 的 StaticMeshComponent，捕获世界变换并注册到碰撞场 |
 | [USDFieldCollisionComponent](Source/Public/SDFieldCollisionComponent.h) | 管理独立碰撞场，提供蓝图批量融合和 Voxel 体积层采样入口 |
+| [USDFieldDebugComponent](Source/Public/SDFieldDebugComponent.h) | 在 PIE 中定时显示指定建筑周围的星球与建筑融合 SDF 线框 |
 | [FSDFieldGrid / FSDFieldInstance / FSDFieldCollisionField](Source/Public/SDFieldCollisionField.h) | 不访问 UObject 的原生数据、实例及线程安全查询实现 |
 
 ## 使用流程
@@ -44,6 +49,19 @@ PrivateDependencyModuleNames.Add("SDFieldPhysics");
 烘焙采用 LOD0 MeshDescription，应用 LOD0 BuildScale3D，并使用引擎 GeometryCore 的网格 SDF 生成能力。网格需要闭合且法线方向一致；工具会尝试焊接唯一匹配的重合边，但不会替开放网格自动补洞。失败会记录错误并保留上一次成功的烘焙。
 
 源 Mesh 内容、构建设置或烘焙参数改变后应重新烘焙并保存。`IsBakeCurrent` 检查资产引用及烘焙参数，不会自动识别同一 Mesh 资产内部几何内容的修改。
+
+#### 预览烘焙结果
+
+烘焙完成后，在资产 Details 面板点击 **Preview Baked Mesh**，打开独立 3D 预览窗口。
+
+- 默认显示从**已烘焙 SDF** 按原采样步长提取的零等值面，不是原始 StaticMesh；表面使用预览材质，不保留原 Mesh 的 UV 和材质。
+- 零值格点按实体边界处理，避免格点对齐的立方体在预览中被额外削角；不通过偏移距离值或放大模型补偿。非对齐棱角、曲面和薄结构仍有离散误差，需要减小 `VoxelSize` 并重新 Bake 来提高采样精度。
+- 勾选 **Show source mesh** 切换到原始 Mesh，在相同坐标和视角下对比碰撞形状。
+- **Wireframe** 切换线框；**Focus (F)** 或键盘 F 聚焦模型。视口支持编辑器常规相机导航。
+- 修改参数并重新 Bake 后，点击 **Refresh baked data** 更新预览。刷新本身不会触发重新烘焙。
+- 如果只修改参数而没有 Bake，窗口会提示正在显示上一次烘焙结果。重复点击同一资产的预览按钮会刷新并聚焦已有窗口。
+
+预览组件只存在于临时 Preview Scene，关闭后销毁，不往当前关卡添加 Actor、不创建碰撞，也不将预览三角形写入烘焙资产。预览是采样场的三角形近似，用于检查精度损失、孔洞和薄壁；不代表已接入物理解算。
 
 ### 2. 配置组件
 
@@ -92,6 +110,39 @@ Result(P) = clamp(min(Base(P), Building1(P), Building2(P), ...), -DistanceBand, 
 空间哈希只查位置附近的建筑，不遍历整颗星球上的所有 Actor。新增、刷新、移除只更新相关源的索引；不修改基础星球距离场。
 
 对于 Voxel 星球，可以调用 `SampleVoxelVolume`，显式传入最终的 **Volume Layer**、世界坐标位置和 LOD。该入口先批量查询 Voxel 层，再与已注册建筑融合。它不会自动寻找当前星球，也不依赖任何游戏项目的星球类。
+
+### 4. 在星球上查看融合结果（PIE 定时刷新）
+
+这与资产的独立预览窗口不同：这里采样的是**运行世界中的星球 Volume Layer 与当前碰撞场全部已注册建筑的并集**，不是把建筑预览 Mesh 叠在星球上。
+
+1. 在已有 `SDFieldCollisionComponent` 的星球或管理 Actor 上，添加 **SDFieldDebugComponent**。该 Actor 上只能有一个碰撞场组件，以免取错字段。
+2. 在调试组件的 **TargetBuilding** 中选择要观察的建筑实例。建筑需要有且仅有一个 `SDFieldActorComponent`，并已成功注册到上述碰撞场。
+3. 明确设置 **VolumeLayer** 的 Stack/最终 Volume 层，选择与星球实际使用一致的层。未设置或查询失败会报错，不会偷偷回退成仅建筑预览。
+4. 开始 PIE。首次调试 Tick 后生成局部线框，默认每 **1 秒**刷新一次。
+5. **绿色线框**是融合 SDF 的零等值面，**黄色盒子**是实际采样范围。建筑与地形相交处的内部表面不会作为并集表面显示；盒子边缘是局部截断，不会封口。
+
+| 参数 | 含义与建议 |
+| --- | --- |
+| `bEnabled` | 开关自动刷新；关闭后清除自动生成的线框 |
+| `SampleSpacing` | 调试采样步长，世界厘米，默认 25；应足够小以保留建筑细节，不会改变烘焙数据 |
+| `RegionMargin` | 在建筑当前 Mesh 世界包围盒每侧额外观察多少厘米，默认 100；与烘焙 Padding 无关 |
+| `RefreshInterval` | 自动刷新间隔，秒，默认 1，最小 0.1；不要误设成每帧重建 |
+| `MaxSamples` | 单次样本预算，默认 262144，硬上限 1048576；超预算明确报错，不自动降低精度 |
+| `VoxelLOD` | 传给星球 Voxel 查询的 LOD，默认 0，不是建筑烘焙分辨率 |
+| `bDrawOnTop` | 默认开启，穿透原场景显示线框，方便看接缝；关闭后按场景深度遮挡 |
+| `SurfaceColor` | 融合表面线框颜色，默认绿色；不区分表面来自哪一个源 |
+| `Status` | PIE 中查看最近一次采样尺寸、三角形数或错误原因 |
+
+运行时也可通过蓝图调用 `RefreshDebugPreview` 手动刷新，或调用 `ClearDebugPreview` 清除并关闭自动刷新。关闭自动刷新时，手动生成的线框会保留到下次刷新或清除。
+
+注意事项：
+
+- **调试工具不替你注册建筑或调用 RefreshField。** 建筑移动、缩放、更换 Mesh 或重新 Bake 后，业务侧仍需更新注册；这里只定时读取当前注册状态，并跟随目标建筑的当前包围盒。
+- 区域内其他已注册建筑也会参与并集；TargetBuilding 只用于确定观察范围，不是排除其他源的过滤器。
+- 可视化使用本组件独占的临时线批组件，不创建物理碰撞或碰撞三角网格，不触发地形重网格，也不清除其他工具的调试线。停止 PIE 或注销调试组件时释放。
+- 采样和表面提取同步运行在游戏线程，会增加调试开销；原始三角形超过 100000 个时拒绝绘制。卡顿或超预算时先增大 `SampleSpacing`、减少 `RegionMargin`，再考虑降低刷新频率。
+- 失败会移除旧线框并填写 `Status`，相同调试错误只记录一次；Voxel 返回非有限距离时，碰撞组件日志会记录具体样本坐标，不用空气值掩盖错误。
+- Shipping 和 Dedicated Server 不绘制。在 PIE 客户端查看时，该客户端也必须具备对应的建筑注册数据；字段本身不会从服务器自动复制到客户端。
 
 ## 数据与精度约定
 
@@ -150,3 +201,7 @@ Result(P) = clamp(min(Base(P), Building1(P), Building2(P), ...), -DistanceBand, 
 ```
 
 测试覆盖网格采样和边界、并集及实例变换、注册/刷新/移除、无效输入，以及真实 StaticMesh 烘焙、CPU 数据序列化和 Actor 组件注册流程。测试使用引擎基础 Cube 资产，不引用游戏项目资产或类型。
+
+预览专项测试使用 `Automation RunTests SDFieldPhysics.Preview`，检查零等值面位置、与引擎源 Mesh 渲染索引一致的正面绕序、朝外的着色法线、格点对齐立方体的表面和体积，以及临时视口中的烘焙几何、原 Mesh 对比组件和无碰撞配置。
+
+运行世界调试测试使用 `Automation RunTests SDFieldPhysics.Debug`，检查开放边界的局部地形/建筑并集、采样预算和输出校验，以及真实 Voxel 体积层采样、定时刷新、目标移动、独占线框清理、无碰撞配置与错误后的过期预览移除。

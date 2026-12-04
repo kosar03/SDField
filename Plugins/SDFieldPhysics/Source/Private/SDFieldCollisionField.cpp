@@ -112,15 +112,15 @@ bool FSDFieldGrid::Sample(const FVector& LocalPosition, float& OutDistance) cons
 FSDFieldCollisionField::FSDFieldCollisionField(const double InBand, const double InIndexCellSize)
 	: Band(InBand), IndexCellSize(InIndexCellSize)
 {
-	check(FMath::IsFinite(Band) && Band > 0.0 && Band <= TNumericLimits<float>::Max());
-	check(FMath::IsFinite(IndexCellSize) && IndexCellSize > 0.0);
+	check(FMath::IsFinite(Band) && Band > 0.f && Band <= TNumericLimits<float>::Max());
+	check(FMath::IsFinite(IndexCellSize) && IndexCellSize > 0.f);
 }
 
 bool FSDFieldCollisionField::GetCell(const FVector& Position, FIntVector& OutCell) const
 {
 	const FVector Index = Position / IndexCellSize;
-	if (!IsFiniteVector(Index) || Index.GetMin() < double(MIN_int32) + 1.0 ||
-		Index.GetMax() > double(MAX_int32) - 1.0)
+	if (!IsFiniteVector(Index) || Index.GetMin() < double(MIN_int32) + 1.f ||
+		Index.GetMax() > double(MAX_int32) - 1.f)
 	{
 		return false;
 	}

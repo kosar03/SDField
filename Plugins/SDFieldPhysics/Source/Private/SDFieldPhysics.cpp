@@ -5,6 +5,10 @@
 #include "Misc/Paths.h"
 #include "ShaderCore.h"
 
+#if WITH_EDITOR
+#include "Editor/SDFieldMeshPreview.h"
+#endif
+
 DEFINE_LOG_CATEGORY_STATIC(LogSDFieldPhysics, Log, All);
 
 #define LOCTEXT_NAMESPACE "FSDFieldPhysicsModule"
@@ -26,6 +30,9 @@ void FSDFieldPhysicsModule::StartupModule()
 
 void FSDFieldPhysicsModule::ShutdownModule()
 {
+#if WITH_EDITOR
+	SDFieldPreview::CloseAll();
+#endif
 }
 
 #undef LOCTEXT_NAMESPACE

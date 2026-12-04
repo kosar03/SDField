@@ -4,6 +4,7 @@
 #include "SDFieldCollisionField.h"
 
 #if WITH_EDITOR
+#include "Editor/SDFieldMeshPreview.h"
 #include "DynamicMesh/DynamicMesh3.h"
 #include "DynamicMesh/Operations/MergeCoincidentMeshEdges.h"
 #include "Implicit/SweepingMeshSDF.h"
@@ -60,6 +61,11 @@ bool USDFieldMeshAsset::IsBakeCurrent() const
 void USDFieldMeshAsset::Bake()
 {
 	BakeMesh();
+}
+
+void USDFieldMeshAsset::PreviewBakedMesh()
+{
+	SDFieldPreview::Open(this);
 }
 
 bool USDFieldMeshAsset::BakeMesh()
